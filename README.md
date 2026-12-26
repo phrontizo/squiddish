@@ -173,7 +173,8 @@ How requests are handled:
   For resources that turned out not to be cacheable, they are forwarded.
 - **`Range`**: answered with the full cached file if there is one, otherwise forwarded
 - **`POST`, `PUT`, `DELETE`** etc.: forwarded; if successful, the cached response for the URL is removed (for the
-  `Accept-Encoding` of the request and for none), and downloads that began earlier are not stored
+  `Accept-Encoding` of the request and for none), and downloads that began earlier are not stored. The same happens if
+  there is no response, since the server may have processed the request nevertheless
 
 Responses are only shared between concurrent requests if they could also be stored.
 

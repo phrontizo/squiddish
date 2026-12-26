@@ -227,7 +227,7 @@ impl DiskCache {
     }
 
     async fn delete_leftover(path: &Path) {
-        tracing::debug!("Deleting incomplete cache file {:?}", path);
+        tracing::debug!("Deleting leftover cache file {:?}", path);
         if let Err(e) = delete_file(path).await {
             tracing::warn!("Failed to delete {:?}: {}", path, e);
         }
@@ -314,8 +314,8 @@ impl DiskCache {
             fs::rename(&data_tmp, base_path.with_extension("data")).await?;
             fs::rename(&meta_tmp, base_path.with_extension("meta")).await?;
 
-            // Whoever makes the entry outdated does so before calling `mark_obsolete`.
-            // So either it is noticed here, or `mark_obsolete` finds the entry.
+            // Whoever makes the entry outdated does so before calling `hide`.
+            // So either it is noticed here, or `hide` finds the entry.
             let mut index = self.index.lock();
             let is_current = is_current();
             if is_current {
@@ -486,29 +486,41 @@ impl DiskCache {
         Ok(())
     }
 
-    /// Hide an entry from readers. Takes effect immediately, unlike deleting the files,
-    /// which has to wait for running writes and is left to `purge`.
-    pub fn mark_obsolete(&self, key: &CacheKey) {
-        if let Some(entry) = self.index.lock().entries.get_mut(&key.hash_hex()) {
-            entry.is_obsolete = true;
+    fn is_obsolete(&self, hash_hex: &str) -> bool {
+        let index = self.index.lock();
+        let entry = index.entries.get(hash_hex);
+        entry.is_some_and(|entry| entry.is_obsolete)
+    }
+
+    /// Hide an entry from readers, without waiting for running writes. Freeing its space
+    /// does have to wait and is left to `purge`.
+    pub async fn hide(&self, key: &CacheKey) {
+        let hash_hex = key.hash_hex();
+        match self.index.lock().entries.get_mut(&hash_hex) {
+            Some(entry) => entry.is_obsolete = true,
+            None => return,
+        }
+
+        // Delete the metadata right away, so that the entry doesn't come back if the
+        // process ends before `purge` gets its turn
+        let _swap = self.swap_lock.write().await;
+        // It may have been replaced in the meantime
+        if self.is_obsolete(&hash_hex) {
+            let path = key.file_path(&self.cache_dir).with_extension("meta");
+            Self::delete_leftover(&path).await;
         }
     }
 
     /// Delete the files of an obsolete entry.
     pub async fn purge(&self, key: &CacheKey) -> Result<()> {
         let hash_hex = key.hash_hex();
-        let is_obsolete = || {
-            let index = self.index.lock();
-            let entry = index.entries.get(&hash_hex);
-            entry.is_some_and(|entry| entry.is_obsolete)
-        };
         // Usually there is nothing to do and no need to wait
-        if !is_obsolete() {
+        if !self.is_obsolete(&hash_hex) {
             return Ok(());
         }
         let _guard = self.write_mutex.lock().await;
         // It may have been replaced in the meantime
-        if is_obsolete() {
+        if self.is_obsolete(&hash_hex) {
             self.delete_entry(&hash_hex).await?;
         }
         Ok(())
@@ -583,7 +595,7 @@ mod tests {
         cache.put(&key, &entry).await.unwrap();
         assert!(cache.get(&key).await.unwrap().is_some());
 
-        cache.mark_obsolete(&key);
+        cache.hide(&key).await;
         assert!(cache.get(&key).await.unwrap().is_none());
         cache.purge(&key).await.unwrap();
         assert_eq!(cache.index.lock().total_size, 0);
@@ -898,5 +910,40 @@ mod tests {
         std::fs::write(&path, meta.to_string()).unwrap();
         assert!(cache.get(&key).await.unwrap().is_none());
         assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn test_entry_that_becomes_outdated_during_the_write_is_dropped() {
+        let dir = TempDir::new().unwrap();
+        let cache = new_cache(&dir, 1024 * 1024).await;
+        let key = test_key("outdated");
+        cache.put(&key, &create_entry(1024)).await.unwrap();
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        let is_current = || checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+        cache
+            .put_if(&key, &create_entry(1024), is_current)
+            .await
+            .unwrap();
+        assert!(checks.into_inner() > 1);
+        assert!(cache.get(&key).await.unwrap().is_none());
+        assert_eq!(cache.index.lock().total_size, 0);
+        for extension in ["meta", "data", "meta.tmp", "data.tmp"] {
+            assert!(!file(&dir, &key, extension).exists(), "{}", extension);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_hidden_entry_does_not_return_after_a_crash() {
+        let dir = TempDir::new().unwrap();
+        let cache = new_cache(&dir, 1024 * 1024).await;
+        let key = test_key("hidden");
+        cache.put(&key, &create_entry(1024)).await.unwrap();
+        let _busy = cache.block_writes().await;
+        cache.hide(&key).await;
+
+        let restarted = new_cache(&dir, 1024 * 1024).await;
+        assert!(restarted.get(&key).await.unwrap().is_none());
+        assert_eq!(restarted.index.lock().total_size, 0);
+        assert!(!file(&dir, &key, "data").exists());
     }
 }

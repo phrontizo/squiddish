@@ -376,7 +376,7 @@ mod tests {
 
     fn start() -> DownloadWriter {
         let key = CacheKey::new("GET", "http://example.com/", &[]);
-        match InflightDownloads::new().join_or_start_download(&key) {
+        match InflightDownloads::new().join_or_start_download(&key, false) {
             DownloadAction::Started(writer) => writer,
             DownloadAction::Joined(_) => unreachable!(),
         }
@@ -387,6 +387,8 @@ mod tests {
             status: hyper::StatusCode::OK,
             headers: hyper::HeaderMap::new(),
             vary: vec![],
+            timestamp: std::time::SystemTime::now(),
+            ttl_seconds: 60,
         })
     }
 

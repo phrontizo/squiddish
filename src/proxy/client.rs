@@ -17,7 +17,7 @@ type RequestBody = Either<LimitedBody<Incoming>, Empty<Bytes>>;
 
 /// Upper limit for connecting. It is divided among the addresses of a host, so this also
 /// determines how soon the second one is tried if the first one doesn't answer.
-const MAX_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+pub const MAX_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 pub struct HttpClient {

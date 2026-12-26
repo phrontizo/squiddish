@@ -1368,6 +1368,52 @@ async fn test_unsafe_request_invalidates_cached_response() {
     assert_eq!(current.text().await.unwrap(), "4");
 }
 
+fn count_files(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .map(|path| if path.is_dir() { count_files(&path) } else { 1 })
+        .sum()
+}
+
+#[tokio::test]
+async fn test_update_takes_effect_even_if_its_client_leaves() {
+    let version = Arc::new(AtomicUsize::new(1));
+    let (origin, _) = start_origin(move |req| {
+        let version = version.clone();
+        async move {
+            if req.method() == "PUT" {
+                sleep(Duration::from_millis(300)).await;
+                version.fetch_add(1, Ordering::SeqCst);
+            }
+            // Large enough for the disk
+            Response::new(full(vec![version.load(Ordering::SeqCst) as u8; 2 << 20]))
+        }
+    })
+    .await;
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().to_path_buf();
+    let (proxy, _handle) = start_proxy_with(|c| c.cache.cache_dir = path).await;
+    let client = proxied(proxy);
+    let url = format!("http://{}/file", origin);
+    get_until_hit(&client, &url).await;
+    // The hit may come from memory while the disk is being written
+    for _ in 0..100 {
+        if count_files(dir.path()) == 2 {
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+
+    let put = client.put(&url).body("new");
+    let abandoned = put.timeout(Duration::from_millis(100)).send().await;
+    assert!(abandoned.unwrap_err().is_timeout());
+    sleep(Duration::from_millis(600)).await;
+    assert_eq!(count_files(dir.path()), 0);
+    let current = client.get(&url).send().await.unwrap();
+    assert_eq!(current.bytes().await.unwrap()[0], 2);
+}
+
 #[tokio::test]
 async fn test_refresh_to_uncacheable_response_removes_old_copy() {
     let count = Arc::new(AtomicUsize::new(0));
@@ -1711,6 +1757,14 @@ async fn test_startup_errors_name_the_cause() {
 async fn test_sigterm_during_startup_is_not_lost() {
     // As process 1 of a container, it would be ignored without a handler
     let dir = tempfile::TempDir::new().unwrap();
+    // Loading has to take long enough for the signal to arrive meanwhile
+    let shard = dir.path().join("00/00");
+    std::fs::create_dir_all(&shard).unwrap();
+    for i in 0..5000 {
+        for extension in ["meta", "data"] {
+            std::fs::write(shard.join(format!("{:064x}.{}", i, extension)), "").unwrap();
+        }
+    }
     let mut process = ProxyProcess::command("127.0.0.1:0".parse().unwrap(), dir.path())
         .env("RUST_LOG", "squiddish=info")
         .stdout(std::process::Stdio::piped())
@@ -1730,4 +1784,7 @@ async fn test_sigterm_during_startup_is_not_lost() {
     };
     proxy.terminate();
     proxy.wait(Duration::from_secs(5)).await;
+    let mut rest = String::new();
+    output.read_to_string(&mut rest).await.unwrap();
+    assert!(!rest.contains("listening"), "loading was not interrupted");
 }

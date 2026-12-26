@@ -36,6 +36,21 @@ pub struct ResponseMeta {
     pub headers: HeaderMap,
     /// Request headers the response varies on (see `CacheEntry::vary`)
     pub vary: Vec<(String, String)>,
+    pub timestamp: SystemTime,
+    pub ttl_seconds: u64,
+}
+
+impl ResponseMeta {
+    pub fn is_expired(&self) -> bool {
+        is_expired(self.timestamp, self.ttl_seconds)
+    }
+}
+
+fn is_expired(timestamp: SystemTime, ttl_seconds: u64) -> bool {
+    // A timestamp in the future means that the clock was changed
+    timestamp
+        .elapsed()
+        .map_or(true, |elapsed| elapsed.as_secs() >= ttl_seconds)
 }
 
 #[derive(Debug, Clone)]
@@ -59,11 +74,7 @@ pub enum CachedBody {
 
 impl<B> CacheEntry<B> {
     pub fn is_expired(&self) -> bool {
-        if let Ok(elapsed) = self.timestamp.elapsed() {
-            elapsed.as_secs() >= self.ttl_seconds
-        } else {
-            true
-        }
+        is_expired(self.timestamp, self.ttl_seconds)
     }
 
     fn map_data<T>(self, f: impl FnOnce(B) -> T) -> CacheEntry<T> {
@@ -216,7 +227,7 @@ impl TieredCache {
             // This makes the entry available while the disk is being written. The previous
             // version must not reappear, not even if memory evicts this one.
             self.memory.put(key.clone(), entry.clone()).await;
-            self.disk.mark_obsolete(key);
+            self.disk.hide(key).await;
         }
 
         if entry.size() > DISK_THRESHOLD {
@@ -243,8 +254,8 @@ impl TieredCache {
         self.hide(key).await;
     }
 
-    /// Stop using stored and in-flight responses. Doesn't wait for the disk; the files are
-    /// deleted by `purge`.
+    /// Stop using stored and in-flight responses. Doesn't wait for running disk writes; the
+    /// files are deleted by `purge`.
     pub async fn invalidate(&self, keys: &[CacheKey]) {
         for key in keys {
             self.inflight.invalidate(key);
@@ -258,7 +269,7 @@ impl TieredCache {
     /// Callers must hold the key's update lock.
     async fn hide(&self, key: &CacheKey) {
         self.memory.remove(key).await;
-        self.disk.mark_obsolete(key);
+        self.disk.hide(key).await;
     }
 
     /// Delete the files of an entry that is not used anymore.
@@ -539,7 +550,7 @@ mod tests {
     }
 
     fn start(cache: &TieredCache, key: &CacheKey) -> DownloadWriter {
-        match cache.inflight().join_or_start_download(key) {
+        match cache.inflight().join_or_start_download(key, false) {
             DownloadAction::Started(writer) => writer,
             DownloadAction::Joined(_) => panic!("already downloading"),
         }
@@ -584,12 +595,12 @@ mod tests {
         for key in &keys {
             assert!(key
                 .file_path(temp_dir.path())
-                .with_extension("meta")
+                .with_extension("data")
                 .exists());
             cache.purge(key).await;
             assert!(!key
                 .file_path(temp_dir.path())
-                .with_extension("meta")
+                .with_extension("data")
                 .exists());
         }
     }

@@ -81,11 +81,21 @@ impl InflightDownloads {
     /// Atomically join an existing download or start a new one.
     /// A single lock covers the check and the insert, so two callers can never both
     /// see "no download" and both start one.
-    pub fn join_or_start_download(&self, key: &CacheKey) -> DownloadAction {
+    ///
+    /// A finished download stays available until it is stored, which can take a while. It
+    /// is replaced if it has expired by then, or if `refresh` demands a new response.
+    pub fn join_or_start_download(&self, key: &CacheKey, refresh: bool) -> DownloadAction {
         let mut downloads = self.downloads.lock();
         if let Some(download) = downloads.get(key) {
-            tracing::debug!("Joining existing download for {}", key.hash_hex());
-            return DownloadAction::Joined(download.clone());
+            let is_too_old = match &*download.status.borrow() {
+                DownloadStatus::Complete(meta) => refresh || meta.is_expired(),
+                _ => false,
+            };
+            if !is_too_old {
+                tracing::debug!("Joining existing download for {}", key.hash_hex());
+                return DownloadAction::Joined(download.clone());
+            }
+            download.outdated.store(true, Ordering::SeqCst);
         }
 
         let download = Arc::new(Download::new());
@@ -217,18 +227,20 @@ mod tests {
             status: hyper::StatusCode::OK,
             headers,
             vary: vec![],
+            timestamp: std::time::SystemTime::now(),
+            ttl_seconds: 60,
         })
     }
 
     fn start(inflight: &InflightDownloads) -> DownloadWriter {
-        match inflight.join_or_start_download(&test_key()) {
+        match inflight.join_or_start_download(&test_key(), false) {
             DownloadAction::Started(writer) => writer,
             DownloadAction::Joined(_) => panic!("expected to start a download"),
         }
     }
 
     fn join(inflight: &InflightDownloads) -> Arc<Download> {
-        match inflight.join_or_start_download(&test_key()) {
+        match inflight.join_or_start_download(&test_key(), false) {
             DownloadAction::Joined(download) => download,
             DownloadAction::Started(_) => panic!("expected to join a download"),
         }
@@ -334,7 +346,28 @@ mod tests {
         let current = start(&inflight);
         assert!(!current.is_outdated());
         drop(outdated);
-        let action = inflight.join_or_start_download(&test_key());
+        let action = inflight.join_or_start_download(&test_key(), false);
         assert!(matches!(action, DownloadAction::Joined(_)));
+    }
+
+    #[test]
+    fn test_finished_download_is_replaced_if_too_old() {
+        let inflight = InflightDownloads::new();
+        let join = |refresh| match inflight.join_or_start_download(&test_key(), refresh) {
+            DownloadAction::Started(writer) => Some(writer),
+            DownloadAction::Joined(_) => None,
+        };
+        let mut first = start(&inflight);
+        assert!(join(true).is_none(), "still running");
+        first.complete(meta());
+        assert!(join(false).is_none(), "still fresh");
+
+        let mut second = join(true).expect("refresh joined a finished download");
+        assert!(first.is_outdated() && !second.is_outdated());
+        second.complete(Arc::new(ResponseMeta {
+            ttl_seconds: 0,
+            ..(*meta()).clone()
+        }));
+        assert!(join(false).is_some(), "joined an expired download");
     }
 }

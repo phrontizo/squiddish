@@ -58,8 +58,9 @@ RUST_LOG=debug cargo test -- --nocapture
 - **Atomic join_or_start_download**: Single lock prevents TOCTOU between check and insert
 - **Update locks**: Storing, removing and promoting a key are mutually exclusive (`TieredCache::update_lock`), so a
   promotion can't bring back a replaced version. Promotions use `try_lock` and are skipped instead of waiting
-- **Requests never wait for disk writes**: Dropping an entry only marks it as obsolete in the index, which hides it from
-  readers (`mark_obsolete`); the files are deleted afterwards (`purge`)
+- **Requests never wait for disk writes**: Dropping an entry only marks it as obsolete in the index and deletes its
+  metadata (`hide`); the space is freed afterwards (`purge`)
+- **Unsafe requests outlive their client**: They run in their own task, so that the cache is invalidated in any case
 - **Outdated downloads**: Invalidating a key takes its in-flight download out of the map and prevents it from being stored
 - **Disk format version**: Increase `FORMAT_VERSION` in `disk.rs` if existing entries must not be used anymore
 - **Shutdown guard**: Connections and background downloads hold a clone of the shutdown receiver, and the process waits

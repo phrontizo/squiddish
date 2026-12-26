@@ -11,7 +11,7 @@ use crate::proxy::policy::{self, CacheUse};
 use crate::proxy::streaming::{
     BodyLimits, Direction, FileBody, LimitedBody, ProxyBody, SharedBody,
 };
-use crate::proxy::tunnel::{configure_socket, handle_connect_tunnel};
+use crate::proxy::tunnel::{configure_socket, connect, handle_connect_tunnel};
 use http_body_util::BodyExt;
 use hyper::body::{Body, Incoming};
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
@@ -164,13 +164,7 @@ impl ProxyHandler {
         // Connect to target BEFORE sending 200 OK.
         // This prevents returning success for non-existent domains
         // and eliminates the double-connection overhead.
-        let target_stream =
-            tokio::time::timeout(self.timeout(), tokio::net::TcpStream::connect(&target_addr))
-                .await
-                .map_err(|_| ProxyError::Timeout(format!("connecting to {}", target_addr)))?
-                .map_err(|e| {
-                    ProxyError::Tunnel(format!("Failed to connect to {}: {}", target_addr, e))
-                })?;
+        let target_stream = connect(&target_addr, self.timeout()).await?;
         configure_socket(&target_stream);
 
         let peer_addr = self.peer_addr;
@@ -236,7 +230,11 @@ impl ProxyHandler {
 
         // Atomically join an existing download or start a new one, so that concurrent
         // requests for the same resource cause a single upstream request.
-        match self.cache.inflight().join_or_start_download(&cache_key) {
+        match self
+            .cache
+            .inflight()
+            .join_or_start_download(&cache_key, !use_cached)
+        {
             DownloadAction::Joined(download) => {
                 tracing::info!("{} Joining in-flight download: {}", cache_type, req.uri());
                 match shared_response(&req, download).await? {
@@ -343,12 +341,13 @@ impl ProxyHandler {
         vary: Vec<(String, String)>,
         ttl_seconds: u64,
     ) {
-        let timestamp = SystemTime::now();
         let (parts, mut body) = response.into_parts();
         let meta = Arc::new(ResponseMeta {
             status: parts.status,
             headers: parts.headers,
             vary,
+            timestamp: SystemTime::now(),
+            ttl_seconds,
         });
         writer.publish_meta(meta.clone());
 
@@ -373,52 +372,60 @@ impl ProxyHandler {
             headers: encode_headers(&meta.headers),
             vary: meta.vary.clone(),
             status: meta.status.as_u16(),
-            timestamp,
-            ttl_seconds,
+            timestamp: meta.timestamp,
+            ttl_seconds: meta.ttl_seconds,
         };
         self.cache.store(&writer, entry).await;
         // Only now, so that there is always either a download to join or a cached copy
         drop(writer);
     }
 
-    /// Forward a request without involving the cache.
+    /// Forward a request without answering it from the cache or storing the response.
     async fn forward(&self, req: Request<Incoming>) -> Result<Response<ProxyBody>> {
-        let method = req.method().clone();
-        let uri = req.uri().clone();
-        let accept_encoding = req.headers().get(header::ACCEPT_ENCODING).cloned();
-        let response = self.fetch(req).await?;
+        if req.method().is_safe() {
+            return self.fetch(req).await;
+        }
 
         // RFC 9111 §4.4: a successful unsafe request invalidates what is stored for its URI
-        let status = response.status();
-        if !method.is_safe() && (status.is_success() || status.is_redirection()) {
-            self.invalidate(&uri, accept_encoding).await;
-        }
-        Ok(response)
-    }
-
-    async fn invalidate(&self, uri: &Uri, accept_encoding: Option<HeaderValue>) {
         let mut variants = vec![HeaderMap::new()];
-        if let Some(value) = accept_encoding {
-            variants.push(HeaderMap::from_iter([(header::ACCEPT_ENCODING, value)]));
+        if let Some(value) = req.headers().get(header::ACCEPT_ENCODING) {
+            let variant = (header::ACCEPT_ENCODING, value.clone());
+            variants.push(HeaderMap::from_iter([variant]));
         }
         let keys: Vec<_> = variants
             .iter()
             .flat_map(|headers| {
-                [Method::GET, Method::HEAD].map(|method| create_cache_key(&method, uri, headers))
+                [Method::GET, Method::HEAD]
+                    .map(|method| create_cache_key(&method, req.uri(), headers))
             })
             .collect();
 
-        // In its own task, because it must not be cancelled if the client disconnects
+        // In its own task, because the origin may process the request even if the client
+        // has given up waiting
         let handler = self.clone();
-        let (invalidated_tx, invalidated_rx) = oneshot::channel();
+        let (response_tx, response_rx) = oneshot::channel();
         tokio::spawn(async move {
-            handler.cache.invalidate(&keys).await;
-            let _ = invalidated_tx.send(());
-            for key in &keys {
-                handler.cache.purge(key).await;
+            let result = handler.fetch(req).await;
+            let has_changed = match &result {
+                Ok(response) => {
+                    response.status().is_success() || response.status().is_redirection()
+                }
+                // Possibly: the connection may have failed after the request was processed
+                Err(_) => true,
+            };
+            if has_changed {
+                handler.cache.invalidate(&keys).await;
+            }
+            let _ = response_tx.send(result);
+            if has_changed {
+                for key in &keys {
+                    handler.cache.purge(key).await;
+                }
             }
         });
-        let _ = invalidated_rx.await;
+        response_rx
+            .await
+            .map_err(|_| ProxyError::Network("Request failed".to_string()))?
     }
 
     /// Send a request upstream and prepare the response for forwarding.

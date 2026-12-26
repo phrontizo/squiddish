@@ -13,19 +13,34 @@ use std::io::ErrorKind;
 use std::time::Duration;
 use tokio::time::{sleep_until, Instant};
 
-pub type HttpClient = Client<HttpConnector, RequestBody>;
 type RequestBody = Either<LimitedBody<Incoming>, Empty<Bytes>>;
 
-pub fn create_client(connect_timeout: Duration) -> HttpClient {
+/// Upper limit for connecting. It is divided among the addresses of a host, so this also
+/// determines how soon the second one is tried if the first one doesn't answer.
+const MAX_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Clone)]
+pub struct HttpClient {
+    pooled: Client<HttpConnector, RequestBody>,
+    /// Opens a new connection for each request
+    unpooled: Client<HttpConnector, RequestBody>,
+}
+
+pub fn create_client(timeout: Duration) -> HttpClient {
     let mut connector = HttpConnector::new();
-    connector.set_connect_timeout(Some(connect_timeout));
+    connector.set_connect_timeout(Some(timeout.min(MAX_CONNECT_TIMEOUT)));
     connector.set_nodelay(true);
     connector.set_keepalive(Some(Duration::from_secs(60)));
 
-    Client::builder(TokioExecutor::new())
-        .pool_idle_timeout(Duration::from_secs(90))
-        .pool_max_idle_per_host(10)
-        .build(connector)
+    HttpClient {
+        pooled: Client::builder(TokioExecutor::new())
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(10)
+            .build(connector.clone()),
+        unpooled: Client::builder(TokioExecutor::new())
+            .pool_max_idle_per_host(0)
+            .build(connector),
+    }
 }
 
 /// Send a request and wait for the response headers.
@@ -45,17 +60,18 @@ pub async fn fetch_with_timeout(
         matches!(*req.method(), Method::GET | Method::HEAD) && req.body().is_end_stream();
     let result = if is_repeatable {
         let req = req.map(|_| Empty::new());
-        let first = client.request(req.clone().map(Either::Right));
+        let first = client.pooled.request(req.clone().map(Either::Right));
         match response_or_timeout(first, &activity, timeout, &host).await? {
             Err(e) if is_connection_closed(&e) => {
                 tracing::debug!("Connection to {} was closed, trying again", host);
-                let second = client.request(req.map(Either::Right));
+                // The other idle connections may have been closed as well
+                let second = client.unpooled.request(req.map(Either::Right));
                 response_or_timeout(second, &activity, timeout, &host).await?
             }
             result => result,
         }
     } else {
-        let response = client.request(req.map(Either::Left));
+        let response = client.pooled.request(req.map(Either::Left));
         response_or_timeout(response, &activity, timeout, &host).await?
     };
     result.map_err(|e| request_error(&host, &e))

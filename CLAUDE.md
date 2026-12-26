@@ -58,11 +58,14 @@ RUST_LOG=debug cargo test -- --nocapture
 - **Atomic join_or_start_download**: Single lock prevents TOCTOU between check and insert
 - **Update locks**: Storing, removing and promoting a key are mutually exclusive (`TieredCache::update_lock`), so a
   promotion can't bring back a replaced version. Promotions use `try_lock` and are skipped instead of waiting
+- **Requests never wait for disk writes**: Dropping an entry only marks it as obsolete in the index, which hides it from
+  readers (`mark_obsolete`); the files are deleted afterwards (`purge`)
 - **Outdated downloads**: Invalidating a key takes its in-flight download out of the map and prevents it from being stored
 - **Disk format version**: Increase `FORMAT_VERSION` in `disk.rs` if existing entries must not be used anymore
 - **Shutdown guard**: Connections and background downloads hold a clone of the shutdown receiver, and the process waits
   for them; tunnels don't. `main` uses `shutdown_background()`, since dropping the runtime waits for DNS lookups
-- **Bodyless GET/HEAD are sent twice at most**: Only if the connection was closed before the response headers arrived
+- **Bodyless GET/HEAD are sent twice at most**: Only if the connection was closed before the response headers arrived;
+  the second time over a new connection, since all pooled ones may be stale
 - **Atomic disk writes**: Temporary files are renamed into place, metadata last, and the data length is verified on read
 - **s-maxage precedence**: Per RFC 9111, `s-maxage` takes priority over `max-age` for shared caches
 - **Request `max-age` is ignored**: apt sends `max-age=0` for all indexes, which would defeat the list TTL

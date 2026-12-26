@@ -22,7 +22,7 @@ const DISK_THRESHOLD: usize = 1024 * 1024;
 const MAX_PROMOTED_SIZE: u64 = 64 * 1024 * 1024;
 
 /// Number of locks that the keys are distributed over. High enough that a request rarely
-/// has to wait for the disk write of an unrelated file.
+/// has to wait for an unrelated file being loaded.
 const UPDATE_LOCKS: usize = 1024;
 
 /// How long and for how many resources to remember that they can't be cached
@@ -97,7 +97,8 @@ pub struct TieredCache {
     disk: DiskCache,
     inflight: InflightDownloads,
     /// Held while a key is updated or promoted from disk to memory. Otherwise a promotion
-    /// could bring back a version that has just been replaced or removed.
+    /// could bring back a version that has just been replaced or removed. Never held while
+    /// waiting for a disk write, since requests wait for it.
     update_locks: Vec<Mutex<()>>,
     /// Resources whose last response could not be cached
     uncacheable: moka::future::Cache<CacheKey, ()>,
@@ -138,12 +139,6 @@ impl TieredCache {
 
     fn update_lock(&self, key: &CacheKey) -> &Mutex<()> {
         &self.update_locks[key.group(UPDATE_LOCKS)]
-    }
-
-    /// Remember that the current version of a resource can't be cached, and drop older ones.
-    pub async fn mark_uncacheable(&self, key: &CacheKey) {
-        self.uncacheable.insert(key.clone(), ()).await;
-        self.remove(key).await;
     }
 
     pub fn is_known_uncacheable(&self, key: &CacheKey) -> bool {
@@ -206,46 +201,76 @@ impl TieredCache {
     /// Store the result of a download, unless it has been invalidated in the meantime.
     /// Failures are logged; the other tier is still used.
     pub async fn store(&self, download: &DownloadWriter, entry: CacheEntry) {
+        self.write(download.key(), entry, || !download.is_outdated())
+            .await;
+    }
+
+    async fn write(&self, key: &CacheKey, entry: CacheEntry, is_current: impl Fn() -> bool) {
+        {
+            let _guard = self.update_lock(key).lock().await;
+            if !is_current() {
+                tracing::debug!("Not storing outdated response for {}", key);
+                return;
+            }
+            self.uncacheable.invalidate(key).await;
+            // This makes the entry available while the disk is being written. The previous
+            // version must not reappear, not even if memory evicts this one.
+            self.memory.put(key.clone(), entry.clone()).await;
+            self.disk.mark_obsolete(key);
+        }
+
+        if entry.size() > DISK_THRESHOLD {
+            if let Err(e) = self.disk.put_if(key, &entry, is_current).await {
+                tracing::warn!("Failed to update disk cache for {}: {}", key, e);
+            }
+        } else {
+            self.purge(key).await;
+        }
+    }
+
+    /// Drop what is stored for a resource whose latest response can't be cached.
+    /// Like `invalidate`, this has to be followed by `purge`.
+    pub async fn reject(&self, download: &DownloadWriter, is_uncacheable: bool) {
         let key = download.key();
-        self.unmark_uncacheable(key).await;
         let _guard = self.update_lock(key).lock().await;
+        // Don't drop a newer version
         if download.is_outdated() {
-            tracing::debug!("Not storing outdated response for {}", key);
             return;
         }
-        self.write(key.clone(), entry).await;
+        if is_uncacheable {
+            self.uncacheable.insert(key.clone(), ()).await;
+        }
+        self.hide(key).await;
+    }
+
+    /// Stop using stored and in-flight responses. Doesn't wait for the disk; the files are
+    /// deleted by `purge`.
+    pub async fn invalidate(&self, keys: &[CacheKey]) {
+        for key in keys {
+            self.inflight.invalidate(key);
+        }
+        for key in keys {
+            let _guard = self.update_lock(key).lock().await;
+            self.hide(key).await;
+        }
+    }
+
+    /// Callers must hold the key's update lock.
+    async fn hide(&self, key: &CacheKey) {
+        self.memory.remove(key).await;
+        self.disk.mark_obsolete(key);
+    }
+
+    /// Delete the files of an entry that is not used anymore.
+    pub async fn purge(&self, key: &CacheKey) {
+        if let Err(e) = self.disk.purge(key).await {
+            tracing::warn!("Failed to remove {} from disk cache: {}", key, e);
+        }
     }
 
     #[cfg(test)]
     async fn put(&self, key: CacheKey, entry: CacheEntry) {
-        let _guard = self.update_lock(&key).lock().await;
-        self.write(key.clone(), entry).await;
-    }
-
-    /// Callers must hold the key's update lock.
-    async fn write(&self, key: CacheKey, entry: CacheEntry) {
-        // Memory first: it makes the entry available while the disk is being written
-        self.memory.put(key.clone(), entry.clone()).await;
-
-        let result = if entry.size() > DISK_THRESHOLD {
-            self.disk.put(&key, &entry).await
-        } else {
-            // A larger, older version must not reappear once memory evicts this one
-            self.disk.remove(&key).await
-        };
-        if let Err(e) = result {
-            tracing::warn!("Failed to update disk cache for {}: {}", key, e);
-        }
-    }
-
-    /// Remove an entry and prevent running downloads from storing it again.
-    pub async fn remove(&self, key: &CacheKey) {
-        self.inflight.invalidate(key);
-        let _guard = self.update_lock(key).lock().await;
-        self.memory.remove(key).await;
-        if let Err(e) = self.disk.remove(key).await {
-            tracing::warn!("Failed to remove {} from disk cache: {}", key, e);
-        }
+        self.write(&key, entry, || true).await;
     }
 }
 
@@ -498,7 +523,7 @@ mod tests {
                 let readers: Vec<_> = readers.collect();
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                 if remove {
-                    cache.remove(&key).await;
+                    cache.invalidate(std::slice::from_ref(&key)).await;
                 } else {
                     cache.put(key.clone(), version(203, 5)).await;
                 }
@@ -511,5 +536,91 @@ mod tests {
                 assert_eq!(status, (!remove).then_some(203));
             }
         }
+    }
+
+    fn start(cache: &TieredCache, key: &CacheKey) -> DownloadWriter {
+        match cache.inflight().join_or_start_download(key) {
+            DownloadAction::Started(writer) => writer,
+            DownloadAction::Joined(_) => panic!("already downloading"),
+        }
+    }
+
+    fn large_entry(status: u16) -> CacheEntry {
+        CacheEntry {
+            data: Bytes::from(vec![0; 2 << 20]),
+            status,
+            ..create_test_entry()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_dropping_entries_does_not_wait_for_disk_writes() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        // Entries are on disk only
+        let cache = TieredCache::new(1024, temp_dir.path().to_path_buf(), 1 << 30)
+            .await
+            .unwrap();
+        let keys = ["a", "b"].map(|name| CacheKey::new("GET", name, &[]));
+        for key in &keys {
+            cache.put(key.clone(), large_entry(200)).await;
+            assert!(cache.get(key).await.is_some());
+        }
+
+        let busy = cache.disk.block_writes().await;
+        let drop_both = async {
+            cache.invalidate(&keys[..1]).await;
+            cache.reject(&start(&cache, &keys[1]), true).await;
+        };
+        tokio::time::timeout(Duration::from_secs(5), drop_both)
+            .await
+            .expect("waited for the disk");
+        for key in &keys {
+            assert!(cache.get(key).await.is_none());
+        }
+        assert!(!cache.is_known_uncacheable(&keys[0]));
+        assert!(cache.is_known_uncacheable(&keys[1]));
+        drop(busy);
+
+        for key in &keys {
+            assert!(key
+                .file_path(temp_dir.path())
+                .with_extension("meta")
+                .exists());
+            cache.purge(key).await;
+            assert!(!key
+                .file_path(temp_dir.path())
+                .with_extension("meta")
+                .exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_outdated_download_does_not_affect_newer_version() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let cache = TieredCache::new(1024, temp_dir.path().to_path_buf(), 1 << 30)
+            .await
+            .unwrap();
+        let key = CacheKey::new("GET", "http://example.com/", &[]);
+        let status = || async { cache.get(&key).await.map(|entry| entry.status) };
+
+        // Invalidated while waiting for the disk
+        let outdated = start(&cache, &key);
+        let busy = cache.disk.block_writes().await;
+        let invalidate = async {
+            tokio::task::yield_now().await;
+            cache.invalidate(std::slice::from_ref(&key)).await;
+            drop(busy);
+        };
+        tokio::join!(cache.store(&outdated, large_entry(200)), invalidate);
+        assert_eq!(status().await, None);
+
+        // The newer one is neither replaced nor dropped, and can still be joined
+        let current = start(&cache, &key);
+        cache.store(&current, large_entry(203)).await;
+        cache.store(&outdated, large_entry(200)).await;
+        cache.reject(&outdated, true).await;
+        assert_eq!(status().await, Some(203));
+        assert!(!cache.is_known_uncacheable(&key));
+        assert!(!current.is_outdated());
     }
 }

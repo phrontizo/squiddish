@@ -151,13 +151,10 @@ impl DownloadWriter {
         self.download.status.send_modify(|_| ());
     }
 
-    /// Concatenate everything received so far.
+    /// Concatenate everything received so far. Always a copy, even of a single chunk:
+    /// in the cache, that chunk would keep the read buffer alive that it is a slice of.
     pub fn body(&self) -> Bytes {
-        let chunks = self.download.chunks.read();
-        match chunks.as_slice() {
-            [single] => single.clone(),
-            chunks => chunks.concat().into(),
-        }
+        self.download.chunks.read().concat().into()
     }
 
     /// Mark the body as complete. Requests can still join until the writer is dropped,
@@ -320,6 +317,11 @@ mod tests {
         let download = writer.download();
         assert_ne!(download.chunk(0).unwrap().as_ptr(), buffer.as_ptr());
         assert_eq!(download.chunk(1).unwrap().as_ptr(), buffer[1000..].as_ptr());
+
+        let writer = start(&InflightDownloads::new());
+        writer.push(buffer.clone());
+        assert_eq!(writer.body(), buffer);
+        assert_ne!(writer.body().as_ptr(), buffer.as_ptr());
     }
 
     #[test]

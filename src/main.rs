@@ -1,4 +1,4 @@
-use squiddish::{Config, ProxyServer, Result};
+use squiddish::{Config, ProxyServer};
 use std::process::ExitCode;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -24,7 +24,7 @@ fn main() -> ExitCode {
     let result = tokio::runtime::Runtime::new()
         .map_err(Into::into)
         .and_then(|runtime| {
-            let result = runtime.block_on(run(config));
+            let result = runtime.block_on(ProxyServer::run(config));
             // Dropping the runtime would wait for blocking operations such as DNS lookups,
             // which can take longer than the time until a container is killed.
             runtime.shutdown_background();
@@ -37,8 +37,4 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-async fn run(config: Config) -> Result<()> {
-    ProxyServer::new(config).await?.run().await
 }

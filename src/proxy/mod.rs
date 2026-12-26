@@ -27,35 +27,29 @@ const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(8);
 /// Upper limit for receiving request headers, including idle time between requests
 const MAX_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Resolves on SIGINT (Ctrl+C) or SIGTERM (docker stop, systemd).
-async fn shutdown_signal() {
-    let interrupt = async {
+/// Resolves on SIGINT (Ctrl+C) or SIGTERM (docker stop, systemd). The signals are caught
+/// from the time of the call, not only when the future is polled.
+#[cfg(unix)]
+fn shutdown_signal() -> Result<impl Future<Output = ()>> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+        }
+    })
+}
+
+#[cfg(not(unix))]
+fn shutdown_signal() -> Result<impl Future<Output = ()>> {
+    Ok(async {
         if let Err(e) = tokio::signal::ctrl_c().await {
-            tracing::error!("Failed to listen for SIGINT: {}", e);
+            tracing::error!("Failed to listen for Ctrl+C: {}", e);
             std::future::pending::<()>().await;
         }
-    };
-
-    #[cfg(unix)]
-    let terminate = async {
-        use tokio::signal::unix::{signal, SignalKind};
-        match signal(SignalKind::terminate()) {
-            Ok(mut stream) => {
-                stream.recv().await;
-            }
-            Err(e) => {
-                tracing::error!("Failed to listen for SIGTERM: {}", e);
-                std::future::pending::<()>().await;
-            }
-        }
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        _ = interrupt => {}
-        _ = terminate => {}
-    }
+    })
 }
 
 pub struct ProxyServer {
@@ -65,7 +59,7 @@ pub struct ProxyServer {
 
 impl ProxyServer {
     pub async fn new(config: Config) -> Result<Self> {
-        // Initialize cache
+        tracing::info!("Loading cache from {}", config.cache.cache_dir.display());
         let cache = TieredCache::new(
             config.cache.memory_size,
             config.cache.cache_dir.clone(),
@@ -79,17 +73,27 @@ impl ProxyServer {
         })
     }
 
-    pub async fn run(self) -> Result<()> {
-        let address = &self.config.bind_addr;
+    /// Load the cache and serve until SIGINT or SIGTERM.
+    pub async fn run(config: Config) -> Result<()> {
+        // First of all: as process 1 of a container, signals are ignored without a handler,
+        // and loading a large cache takes a while
+        let shutdown = shutdown_signal()?;
+        tokio::pin!(shutdown);
+        let server = tokio::select! {
+            server = Self::new(config) => server?,
+            _ = &mut shutdown => return Ok(()),
+        };
+
+        let address = &server.config.bind_addr;
         let listener = TcpListener::bind(address)
             .await
             .map_err(|e| ProxyError::Network(format!("Failed to listen on {}: {}", address, e)))?;
-        self.serve(listener).await
+        server.serve_until(listener, shutdown).await
     }
 
     /// Serve using a pre-bound listener (used by tests to avoid port races)
     pub async fn serve(self, listener: TcpListener) -> Result<()> {
-        self.serve_until(listener, shutdown_signal()).await
+        self.serve_until(listener, shutdown_signal()?).await
     }
 
     async fn serve_until(

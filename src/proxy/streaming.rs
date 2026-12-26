@@ -184,6 +184,8 @@ pub struct LimitedBody<B> {
     /// one being waited for, so a slow receiver doesn't count as a stalled sender.
     waiting: bool,
     activity: Activity,
+    /// Another body that has to make progress before this one can be expected to
+    prerequisite: Option<Activity>,
     finished: bool,
 }
 
@@ -197,6 +199,7 @@ impl<B: Body> LimitedBody<B> {
             sleep: Box::pin(tokio::time::sleep(limits.idle_timeout)),
             waiting: false,
             activity: Activity::start(),
+            prerequisite: None,
             finished: false,
             inner,
         };
@@ -204,6 +207,13 @@ impl<B: Body> LimitedBody<B> {
             return Err(body.too_large());
         }
         Ok(body)
+    }
+
+    /// Don't count the time in which the given upload is still in progress.
+    /// The server may send response headers first, but the body only after the upload.
+    pub fn waiting_for(mut self, upload: Activity) -> Self {
+        self.prerequisite = Some(upload);
+        self
     }
 
     pub fn activity(&self) -> Activity {
@@ -224,6 +234,13 @@ impl<B: Body> LimitedBody<B> {
             }
             Direction::Response => ProxyError::Timeout("response body stalled".to_string()),
         }
+    }
+}
+
+impl<B> Drop for LimitedBody<B> {
+    fn drop(&mut self) {
+        // Nobody waits for the client anymore
+        self.activity.set(Progress::Received(Instant::now()));
     }
 }
 
@@ -250,7 +267,17 @@ where
                     let deadline = Instant::now() + this.limits.idle_timeout;
                     this.sleep.as_mut().reset(deadline);
                 }
-                ready!(this.sleep.as_mut().poll(cx));
+                loop {
+                    ready!(this.sleep.as_mut().poll(cx));
+                    let Some(upload) = &this.prerequisite else {
+                        break;
+                    };
+                    let deadline = upload.waiting_since() + this.limits.idle_timeout;
+                    if deadline <= Instant::now() {
+                        break;
+                    }
+                    this.sleep.as_mut().reset(deadline);
+                }
                 this.finished = true;
                 return Poll::Ready(Some(Err(this.timed_out())));
             }
@@ -427,6 +454,15 @@ mod tests {
 
         let error = limited(vec![1, 11], 100).collect().await.unwrap_err();
         assert!(matches!(error, ProxyError::Timeout(_)), "{:?}", error);
+
+        // The same delay is fine during an upload, but not after it
+        let upload = limited(vec![], 100);
+        let activity = upload.activity();
+        activity.set(Progress::AwaitingClient);
+        let mut body = limited(vec![35, 11], 100).waiting_for(activity);
+        body.frame().await.unwrap().unwrap();
+        drop(upload);
+        assert!(body.frame().await.unwrap().is_err());
 
         // A receiver that takes its time is not mistaken for a stalled sender
         let mut body = limited(vec![1, 5], 100);

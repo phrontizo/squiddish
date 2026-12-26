@@ -300,21 +300,17 @@ impl ProxyHandler {
                 }
                 None => {
                     tracing::debug!("Response not cacheable: {}", cache_key.uri());
-                    match response.status() {
-                        StatusCode::OK => handler.cache.mark_uncacheable(&cache_key).await,
-                        // Other errors don't mean that a stored copy is outdated
-                        status
-                            if status.is_success()
-                                || status == StatusCode::NOT_FOUND
-                                || status == StatusCode::GONE =>
-                        {
-                            handler.cache.remove(&cache_key).await;
-                        }
-                        _ => {}
+                    let status = response.status();
+                    let is_gone = matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE);
+                    // Other errors don't mean that a stored copy is outdated
+                    if status.is_success() || is_gone {
+                        let is_uncacheable = status == StatusCode::OK;
+                        handler.cache.reject(&writer, is_uncacheable).await;
                     }
                     writer.not_shareable();
                     // If the client is gone, this drops the response and stops the download
                     let _ = unshared_tx.send(response);
+                    handler.cache.purge(&cache_key).await;
                 }
             }
         });
@@ -395,21 +391,34 @@ impl ProxyHandler {
         // RFC 9111 §4.4: a successful unsafe request invalidates what is stored for its URI
         let status = response.status();
         if !method.is_safe() && (status.is_success() || status.is_redirection()) {
-            let mut headers = HeaderMap::new();
-            self.invalidate(&uri, &headers).await;
-            if let Some(accept_encoding) = accept_encoding {
-                headers.insert(header::ACCEPT_ENCODING, accept_encoding);
-                self.invalidate(&uri, &headers).await;
-            }
+            self.invalidate(&uri, accept_encoding).await;
         }
         Ok(response)
     }
 
-    async fn invalidate(&self, uri: &Uri, headers: &HeaderMap) {
-        for method in [Method::GET, Method::HEAD] {
-            let key = create_cache_key(&method, uri, headers);
-            self.cache.remove(&key).await;
+    async fn invalidate(&self, uri: &Uri, accept_encoding: Option<HeaderValue>) {
+        let mut variants = vec![HeaderMap::new()];
+        if let Some(value) = accept_encoding {
+            variants.push(HeaderMap::from_iter([(header::ACCEPT_ENCODING, value)]));
         }
+        let keys: Vec<_> = variants
+            .iter()
+            .flat_map(|headers| {
+                [Method::GET, Method::HEAD].map(|method| create_cache_key(&method, uri, headers))
+            })
+            .collect();
+
+        // In its own task, because it must not be cancelled if the client disconnects
+        let handler = self.clone();
+        let (invalidated_tx, invalidated_rx) = oneshot::channel();
+        tokio::spawn(async move {
+            handler.cache.invalidate(&keys).await;
+            let _ = invalidated_tx.send(());
+            for key in &keys {
+                handler.cache.purge(key).await;
+            }
+        });
+        let _ = invalidated_rx.await;
     }
 
     /// Send a request upstream and prepare the response for forwarding.
@@ -420,7 +429,9 @@ impl ProxyHandler {
         };
         let (parts, body) = req.into_parts();
         let is_chunked = !body.is_end_stream() && body.size_hint().exact().is_none();
-        let mut upstream_req = Request::new(LimitedBody::new(body, limits, Direction::Request)?);
+        let body = LimitedBody::new(body, limits, Direction::Request)?;
+        let upload = body.activity();
+        let mut upstream_req = Request::new(body);
         *upstream_req.method_mut() = parts.method;
         *upstream_req.uri_mut() = parts.uri;
         *upstream_req.headers_mut() = filter_headers(parts.headers);
@@ -442,7 +453,7 @@ impl ProxyHandler {
         let response = fetch_with_timeout(&self.client, upstream_req, self.timeout()).await?;
 
         let (parts, body) = response.into_parts();
-        let body = LimitedBody::new(body, limits, Direction::Response)?;
+        let body = LimitedBody::new(body, limits, Direction::Response)?.waiting_for(upload);
         let mut response = Response::new(ProxyBody::Upstream(body));
         *response.status_mut() = parts.status;
         *response.headers_mut() = filter_headers(parts.headers);

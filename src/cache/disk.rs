@@ -77,10 +77,17 @@ pub struct DiskBody {
     pub len: u64,
 }
 
-/// Tracked entries: sizes for accounting, insertion order for eviction (oldest first)
+struct IndexEntry {
+    size: u64,
+    /// Must not be used anymore. The files still have to be deleted.
+    is_obsolete: bool,
+}
+
+/// Tracked entries, and their insertion order for eviction (oldest first).
+/// Only entries that are tracked and not obsolete are visible to readers.
 #[derive(Default)]
 struct Index {
-    sizes: HashMap<String, u64>,
+    entries: HashMap<String, IndexEntry>,
     order: VecDeque<String>,
     total_size: u64,
 }
@@ -89,13 +96,17 @@ impl Index {
     fn insert(&mut self, hash_hex: String, size: u64) {
         self.remove(&hash_hex);
         self.total_size += size;
-        self.sizes.insert(hash_hex.clone(), size);
+        let entry = IndexEntry {
+            size,
+            is_obsolete: false,
+        };
+        self.entries.insert(hash_hex.clone(), entry);
         self.order.push_back(hash_hex);
     }
 
     fn remove(&mut self, hash_hex: &str) {
-        if let Some(size) = self.sizes.remove(hash_hex) {
-            self.total_size -= size;
+        if let Some(entry) = self.entries.remove(hash_hex) {
+            self.total_size -= entry.size;
             // Eviction always removes the first one
             if self.order.front().is_some_and(|h| h == hash_hex) {
                 self.order.pop_front();
@@ -210,7 +221,7 @@ impl DiskCache {
         tracing::info!(
             "Disk cache index rebuilt: {} bytes used, {} entries tracked",
             index.total_size,
-            index.sizes.len()
+            index.entries.len()
         );
         Ok(())
     }
@@ -279,7 +290,15 @@ impl DiskCache {
 
     /// Write an entry to temporary files and move them into place once they are complete,
     /// so neither a failed write nor a crash can leave a partial entry behind.
-    async fn write_entry(&self, base_path: &Path, meta_json: &[u8], data: &[u8]) -> Result<()> {
+    /// Returns whether the entry was still current in the end, and is tracked now.
+    async fn write_entry(
+        &self,
+        key: &CacheKey,
+        meta_json: &[u8],
+        data: &[u8],
+        is_current: impl Fn() -> bool,
+    ) -> Result<bool> {
+        let base_path = key.file_path(&self.cache_dir);
         if let Some(parent) = base_path.parent() {
             fs::create_dir_all(parent).await?;
         }
@@ -293,17 +312,26 @@ impl DiskCache {
             let _swap = self.swap_lock.write().await;
             // Metadata last: it is what makes the entry visible
             fs::rename(&data_tmp, base_path.with_extension("data")).await?;
-            fs::rename(&meta_tmp, base_path.with_extension("meta")).await
+            fs::rename(&meta_tmp, base_path.with_extension("meta")).await?;
+
+            // Whoever makes the entry outdated does so before calling `mark_obsolete`.
+            // So either it is noticed here, or `mark_obsolete` finds the entry.
+            let mut index = self.index.lock();
+            let is_current = is_current();
+            if is_current {
+                index.insert(key.hash_hex(), (meta_json.len() + data.len()) as u64);
+            }
+            Ok(is_current)
         }
         .await;
 
-        if let Err(e) = result {
-            for path in [meta_tmp, data_tmp, base_path.with_extension("data")] {
+        if !matches!(result, Ok(true)) {
+            let [meta, data] = ["meta", "data"].map(|ext| base_path.with_extension(ext));
+            for path in [meta_tmp, data_tmp, meta, data] {
                 Self::delete_leftover(&path).await;
             }
-            return Err(e.into());
         }
-        Ok(())
+        result
     }
 
     /// Open an entry without reading its body.
@@ -313,6 +341,14 @@ impl DiskCache {
 
         let (mut meta_file, data_file) = {
             let _swap = self.swap_lock.read().await;
+            let is_visible = {
+                let index = self.index.lock();
+                let entry = index.entries.get(&key.hash_hex());
+                entry.is_some_and(|entry| !entry.is_obsolete)
+            };
+            if !is_visible {
+                return Ok(None);
+            }
             let meta_file = match fs::File::open(base_path.with_extension("meta")).await {
                 Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
                 result => result?,
@@ -390,8 +426,23 @@ impl DiskCache {
         }
     }
 
+    #[cfg(test)]
     pub async fn put(&self, key: &CacheKey, entry: &CacheEntry) -> Result<()> {
+        self.put_if(key, entry, || true).await
+    }
+
+    /// Store an entry, unless `is_current` returns false at any time until it is stored.
+    pub async fn put_if(
+        &self,
+        key: &CacheKey,
+        entry: &CacheEntry,
+        is_current: impl Fn() -> bool,
+    ) -> Result<()> {
         let _guard = self.write_mutex.lock().await;
+        // A newer version may already have been stored
+        if !is_current() {
+            return Ok(());
+        }
 
         let meta_json = serde_json::to_vec(&DiskCacheMetadata {
             version: FORMAT_VERSION,
@@ -407,8 +458,7 @@ impl DiskCache {
 
         // The previous version is obsolete in any case. Removing it first also means
         // its space doesn't force unrelated entries out.
-        let hash_hex = key.hash_hex();
-        self.delete_entry(&hash_hex).await?;
+        self.delete_entry(&key.hash_hex()).await?;
 
         // Reject entries that exceed the entire cache capacity — writing them would
         // evict everything and then immediately exceed max_size with no recourse.
@@ -422,30 +472,52 @@ impl DiskCache {
         }
 
         self.evict_if_needed(entry_size).await?;
-        self.write_entry(&key.file_path(&self.cache_dir), &meta_json, &entry.data)
-            .await?;
-
-        let mut index = self.index.lock();
-        index.insert(hash_hex, entry_size);
-        tracing::debug!(
-            "Cached entry on disk: {} bytes, total: {}/{}",
-            entry_size,
-            index.total_size,
-            self.max_size
-        );
-
+        if self
+            .write_entry(key, &meta_json, &entry.data, is_current)
+            .await?
+        {
+            tracing::debug!(
+                "Cached entry on disk: {} bytes, total: {}/{}",
+                entry_size,
+                self.index.lock().total_size,
+                self.max_size
+            );
+        }
         Ok(())
     }
 
-    pub async fn remove(&self, key: &CacheKey) -> Result<()> {
+    /// Hide an entry from readers. Takes effect immediately, unlike deleting the files,
+    /// which has to wait for running writes and is left to `purge`.
+    pub fn mark_obsolete(&self, key: &CacheKey) {
+        if let Some(entry) = self.index.lock().entries.get_mut(&key.hash_hex()) {
+            entry.is_obsolete = true;
+        }
+    }
+
+    /// Delete the files of an obsolete entry.
+    pub async fn purge(&self, key: &CacheKey) -> Result<()> {
         let hash_hex = key.hash_hex();
-        // Most keys were never on disk; don't wait for a running write to find that out
-        if !self.index.lock().sizes.contains_key(&hash_hex) {
+        let is_obsolete = || {
+            let index = self.index.lock();
+            let entry = index.entries.get(&hash_hex);
+            entry.is_some_and(|entry| entry.is_obsolete)
+        };
+        // Usually there is nothing to do and no need to wait
+        if !is_obsolete() {
             return Ok(());
         }
         let _guard = self.write_mutex.lock().await;
-        self.delete_entry(&hash_hex).await?;
+        // It may have been replaced in the meantime
+        if is_obsolete() {
+            self.delete_entry(&hash_hex).await?;
+        }
         Ok(())
+    }
+
+    /// Simulate a long write
+    #[cfg(test)]
+    pub async fn block_writes(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.write_mutex.lock().await
     }
 }
 
@@ -511,7 +583,10 @@ mod tests {
         cache.put(&key, &entry).await.unwrap();
         assert!(cache.get(&key).await.unwrap().is_some());
 
-        cache.remove(&key).await.unwrap();
+        cache.mark_obsolete(&key);
+        assert!(cache.get(&key).await.unwrap().is_none());
+        cache.purge(&key).await.unwrap();
+        assert_eq!(cache.index.lock().total_size, 0);
         assert!(cache.get(&key).await.unwrap().is_none());
     }
 
@@ -768,7 +843,10 @@ mod tests {
         cache.put(&a, &create_entry(1024)).await.unwrap();
         let index = cache.index.lock();
         assert_eq!(index.order, [b.hash_hex(), a.hash_hex()]);
-        assert_eq!(index.total_size, index.sizes.values().sum::<u64>());
+        assert_eq!(
+            index.total_size,
+            index.entries.values().map(|e| e.size).sum::<u64>()
+        );
     }
 
     #[tokio::test]
@@ -788,8 +866,8 @@ mod tests {
             .unwrap();
 
         let index = cache.index.lock();
-        assert!(index.sizes.contains_key(&stuck.hash_hex()));
-        assert!(!index.sizes.contains_key(&other.hash_hex()));
+        assert!(index.entries.contains_key(&stuck.hash_hex()));
+        assert!(!index.entries.contains_key(&other.hash_hex()));
     }
 
     #[tokio::test]

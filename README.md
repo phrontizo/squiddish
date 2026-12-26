@@ -128,7 +128,7 @@ A TTL of `0` disables caching for that category.
 |-----------------------------|-----------|-----------------------------------------------------------|
 | `SQUIDDISH_MAX_BODY_SIZE`   | `10GB`    | Maximum request and response body size                    |
 | `SQUIDDISH_MAX_CONNECTIONS` | `1000`    | Maximum concurrent connections, tunnels and downloads     |
-| `SQUIDDISH_TIMEOUT`         | `5m`      | Limit for connecting, response headers and stalled bodies |
+| `SQUIDDISH_TIMEOUT`         | `5m`      | Limit for connecting (30s at most), response headers and stalled bodies |
 | `SQUIDDISH_STRICT_HTTPS`    | `true`    | Only allow CONNECT on port 443                            |
 | `SQUIDDISH_ALLOWED_HOSTS`   | _(empty)_ | Comma-separated allowed host patterns (empty = allow all) |
 | `SQUIDDISH_BLOCKED_HOSTS`   | _(empty)_ | Comma-separated blocked host patterns                     |

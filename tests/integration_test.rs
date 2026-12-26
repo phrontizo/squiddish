@@ -10,7 +10,7 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{sleep, timeout, Duration};
 
@@ -1376,8 +1376,12 @@ async fn test_refresh_to_uncacheable_response_removes_old_copy() {
         async move {
             // An error says nothing about the stored copy, unlike a new version
             Response::builder()
-                .status(if n == 1 { 503 } else { 200 })
-                .header("cache-control", if n > 1 { "no-store" } else { "public" })
+                .status(match n {
+                    1 => 503,
+                    5 => 404,
+                    _ => 200,
+                })
+                .header("cache-control", if n == 2 { "no-store" } else { "public" })
                 .body(full(n.to_string()))
                 .unwrap()
         }
@@ -1395,21 +1399,28 @@ async fn test_refresh_to_uncacheable_response_removes_old_copy() {
     assert_eq!(get("").await, "0");
     assert_eq!(get("no-cache").await, "2");
     assert_eq!(get("").await, "3");
+    get_until_hit(&client, &url).await;
+    assert_eq!(get("no-cache").await, "4");
+    get_until_hit(&client, &url).await;
+    assert_eq!(get("no-cache").await, "5");
+    assert_eq!(get("").await, "6");
 }
 
 #[tokio::test]
 async fn test_conditional_requests_for_uncacheable_resources_are_forwarded() {
     let full_responses = Arc::new(AtomicUsize::new(0));
     let counter = full_responses.clone();
-    let (origin, _) = start_origin(move |req| {
+    let (origin, hits) = start_origin(move |req| {
         let conditional = req.headers().contains_key("if-none-match");
+        // A later version is cacheable
+        let is_new = header(&req, "if-none-match") == "\"v0\"";
         if !conditional {
             counter.fetch_add(1, Ordering::SeqCst);
         }
         async move {
             Response::builder()
-                .status(if conditional { 304 } else { 200 })
-                .header("cache-control", "no-cache")
+                .status(if conditional && !is_new { 304 } else { 200 })
+                .header("cache-control", if is_new { "public" } else { "no-cache" })
                 .header("etag", "\"v1\"")
                 .body(full(if conditional { "" } else { "large" }))
                 .unwrap()
@@ -1418,12 +1429,21 @@ async fn test_conditional_requests_for_uncacheable_resources_are_forwarded() {
     .await;
     let (proxy, _handle) = start_proxy_server().await;
     let client = proxied(proxy);
-    for _ in 0..3 {
+    let get = |etag: &'static str| {
         let request = client.get(format!("http://{}/", origin));
-        let response = request.header("if-none-match", "\"v1\"").send().await;
-        assert_eq!(response.unwrap().status(), 304);
+        async move { request.header("if-none-match", etag).send().await.unwrap() }
+    };
+    for _ in 0..3 {
+        assert_eq!(get("\"v1\"").await.status(), 304);
     }
     assert_eq!(full_responses.load(Ordering::SeqCst), 1);
+
+    // Seeing a cacheable version ends the special treatment: the next request is sent
+    // without its condition, in order to fill the cache
+    assert_eq!(get("\"v0\"").await.status(), 200);
+    assert_eq!(get("\"v1\"").await.status(), 304);
+    assert_eq!(full_responses.load(Ordering::SeqCst), 2);
+    assert_eq!(hits.load(Ordering::SeqCst), 5);
 }
 
 #[tokio::test]
@@ -1471,6 +1491,45 @@ async fn test_upload_timeout_measures_inactivity() {
 }
 
 #[tokio::test]
+async fn test_slow_upload_survives_early_response_headers() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut received = Vec::new();
+                while !received.ends_with(b"\r\n\r\n") {
+                    received.push(stream.read_u8().await.unwrap());
+                }
+                let head = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n";
+                stream.write_all(head).await.unwrap();
+                stream.read_exact(&mut [0; 5]).await.unwrap();
+                stream.write_all(b"done").await.unwrap();
+            });
+        }
+    });
+    let (proxy, _handle) = start_proxy_with(|c| c.security.timeout_seconds = 1).await;
+
+    let mut stream = TcpStream::connect(proxy).await.unwrap();
+    let head = format!(
+        "POST http://{origin}/ HTTP/1.1\r\nHost: {origin}\r\nConnection: close\r\n\
+         Content-Length: 5\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    for _ in 0..5 {
+        sleep(Duration::from_millis(500)).await;
+        stream.write_all(b"x").await.unwrap();
+    }
+    let mut response = String::new();
+    timeout(Duration::from_secs(4), stream.read_to_string(&mut response))
+        .await
+        .expect("no complete response")
+        .unwrap();
+    assert!(response.ends_with("done"), "{}", response);
+}
+
+#[tokio::test]
 async fn test_stale_pooled_connection_is_replaced() {
     // Answers one request per connection, but only closes it when the next one arrives
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1481,6 +1540,7 @@ async fn test_stale_pooled_connection_is_replaced() {
             tokio::spawn(async move {
                 let mut buffer = [0; 4096];
                 let _ = stream.read(&mut buffer).await;
+                sleep(Duration::from_millis(100)).await;
                 let response = b"HTTP/1.1 200 OK\r\nCache-Control: no-store\r\n\
                     Content-Length: 2\r\n\r\nok";
                 stream.write_all(response).await.unwrap();
@@ -1490,11 +1550,15 @@ async fn test_stale_pooled_connection_is_replaced() {
     });
     let (proxy, _handle) = start_proxy_server().await;
     let client = proxied(proxy);
-    for _ in 0..3 {
+    let get = || async {
         let response = client.get(format!("http://{}/", origin)).send().await;
         assert_eq!(response.unwrap().text().await.unwrap(), "ok");
         sleep(Duration::from_millis(20)).await;
-    }
+    };
+    // Now there are several of them
+    futures::join!(get(), get(), get(), get());
+    get().await;
+    get().await;
 }
 
 #[tokio::test]
@@ -1640,4 +1704,30 @@ async fn test_startup_errors_name_the_cause() {
         assert!(message.contains(&cause), "{}", message);
         assert!(!message.contains("Os {"), "{}", message);
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_sigterm_during_startup_is_not_lost() {
+    // As process 1 of a container, it would be ignored without a handler
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut process = ProxyProcess::command("127.0.0.1:0".parse().unwrap(), dir.path())
+        .env("RUST_LOG", "squiddish=info")
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = tokio::io::BufReader::new(process.stdout.take().unwrap());
+    let mut line = String::new();
+    timeout(Duration::from_secs(5), output.read_line(&mut line))
+        .await
+        .expect("no output")
+        .unwrap();
+    assert!(line.contains("Loading cache"), "{}", line);
+
+    let mut proxy = ProxyProcess {
+        process,
+        addr: "127.0.0.1:0".parse().unwrap(),
+    };
+    proxy.terminate();
+    proxy.wait(Duration::from_secs(5)).await;
 }

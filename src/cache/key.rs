@@ -35,6 +35,11 @@ impl CacheKey {
         hex::encode(self.hash)
     }
 
+    /// Distribute keys evenly over `count` groups (up to 65536).
+    pub fn group(&self, count: usize) -> usize {
+        usize::from(u16::from_be_bytes([self.hash[0], self.hash[1]])) % count
+    }
+
     pub fn uri(&self) -> &str {
         &self.uri
     }

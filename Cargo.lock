@@ -1267,7 +1267,7 @@ dependencies = [
 
 [[package]]
 name = "squiddish"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "bytes",
  "futures",
@@ -1282,6 +1282,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "socket2",
  "tempfile",
  "thiserror",
  "tokio",

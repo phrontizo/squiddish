@@ -6,7 +6,13 @@ on:
     tags: ["v*"]
 
 jobs:
+  test:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
   build:
+    needs: test
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -14,9 +20,6 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -44,9 +47,10 @@ jobs:
           tags: |
             # Push to master -> :edge
             type=raw,value=edge,enable={{is_default_branch}}
-            # Tag v1.2.3 -> :latest, :v1.2.3, :v1.2, :v1
-            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/') }}
-            type=semver,pattern=v{{version}}
+            # Tag v1.2.3 -> :v1.2.3, :v1.2, :v1 and (implicitly, by the default
+            # flavor latest=auto) :latest. Pre-releases such as v1.2.3-rc.1 only get
+            # their own tag, which keeps its "v" only with {{raw}}.
+            type=semver,pattern={{raw}}
             type=semver,pattern=v{{major}}.{{minor}}
             type=semver,pattern=v{{major}}
 

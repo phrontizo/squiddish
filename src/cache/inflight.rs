@@ -1,62 +1,76 @@
 use bytes::Bytes;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::watch;
 
-use super::CacheKey;
+use super::{CacheKey, ResponseMeta};
+use crate::error::ProxyError;
 
-/// Represents a chunk of data in the download stream
+/// Smaller chunks are copied. They are slices of the connection's read buffer, so keeping
+/// one alive would keep the whole buffer, which can be many times as large.
+const MIN_SHARED_CHUNK: usize = 16 * 1024;
+
+/// Progress of an in-flight download, as seen by its readers.
 #[derive(Debug, Clone)]
-pub enum DownloadChunk {
-    Data(Bytes),
-    Complete,
-    Error(String),
+pub enum DownloadStatus {
+    /// Waiting for the upstream response headers
+    Connecting,
+    /// Headers received, body chunks are arriving
+    Streaming(Arc<ResponseMeta>),
+    /// The whole body has been received
+    Complete(Arc<ResponseMeta>),
+    /// The response may only be used by the request that triggered it
+    NotShareable,
+    /// The download failed; the body received so far is incomplete
+    Failed(Arc<ProxyError>),
 }
 
-/// Response metadata (status + headers) for in-flight downloads.
-/// Shared with joiners so they receive correct response headers.
-#[derive(Debug, Clone)]
-pub struct ResponseMeta {
-    pub status: u16,
-    pub headers: Vec<(String, String)>,
+/// A download shared by every client that requested the same resource.
+///
+/// All chunks stay available until the last reader is gone, so readers proceed at
+/// their own pace: a slow client can fall arbitrarily far behind without losing data.
+pub struct Download {
+    chunks: RwLock<Vec<Bytes>>,
+    status: watch::Sender<DownloadStatus>,
+    /// The resource has been modified since the download began
+    outdated: AtomicBool,
 }
+
+impl Download {
+    fn new() -> Self {
+        Self {
+            chunks: RwLock::new(Vec::new()),
+            status: watch::Sender::new(DownloadStatus::Connecting),
+            outdated: AtomicBool::new(false),
+        }
+    }
+
+    pub fn chunk(&self, index: usize) -> Option<Bytes> {
+        self.chunks.read().get(index).cloned()
+    }
+
+    /// Observe the status. Receivers are also notified about every new chunk.
+    pub fn subscribe(&self) -> watch::Receiver<DownloadStatus> {
+        self.status.subscribe()
+    }
+}
+
+type DownloadMap = Arc<Mutex<HashMap<CacheKey, Arc<Download>>>>;
 
 /// Manages in-flight downloads to handle concurrent requests for the same resource
+#[derive(Default)]
 pub struct InflightDownloads {
-    downloads: Arc<RwLock<HashMap<String, DownloadState>>>,
-}
-
-/// Result type for response metadata: Ok with headers, or Err with error message.
-pub type ResponseMetaResult = Result<ResponseMeta, String>;
-
-struct DownloadState {
-    sender: broadcast::Sender<DownloadChunk>,
-    accumulated: Arc<RwLock<Vec<Bytes>>>,
-    meta_tx: watch::Sender<Option<ResponseMetaResult>>,
+    downloads: DownloadMap,
 }
 
 /// Result of an atomic join-or-start operation on an in-flight download.
 pub enum DownloadAction {
-    /// Joined an existing download: (broadcast receiver, accumulated chunks, meta receiver)
-    Joined(
-        broadcast::Receiver<DownloadChunk>,
-        Vec<Bytes>,
-        watch::Receiver<Option<ResponseMetaResult>>,
-    ),
-    /// Started a new download: (broadcast sender, meta receiver)
-    Started(
-        broadcast::Sender<DownloadChunk>,
-        watch::Receiver<Option<ResponseMetaResult>>,
-    ),
-}
-
-impl Default for InflightDownloads {
-    fn default() -> Self {
-        Self {
-            downloads: Arc::new(RwLock::new(HashMap::new())),
-        }
-    }
+    /// Somebody else is already downloading this resource
+    Joined(Arc<Download>),
+    /// The caller is responsible for downloading and must drive the writer
+    Started(DownloadWriter),
 }
 
 impl InflightDownloads {
@@ -65,136 +79,129 @@ impl InflightDownloads {
     }
 
     /// Atomically join an existing download or start a new one.
-    /// Holds a single write lock across the check-and-insert to prevent
-    /// TOCTOU races where two callers both see "no download" and both start one.
+    /// A single lock covers the check and the insert, so two callers can never both
+    /// see "no download" and both start one.
     pub fn join_or_start_download(&self, key: &CacheKey) -> DownloadAction {
-        let key_str = key.hash_hex();
-        let mut downloads = self.downloads.write();
-
-        if let Some(state) = downloads.get(&key_str) {
-            // Subscribe first, then read accumulated.
-            // The write lock blocks add_chunk (which needs a read lock),
-            // so no chunks can arrive between subscribe and accumulated read.
-            let receiver = state.sender.subscribe();
-            let accumulated = state.accumulated.read().clone();
-            let meta_rx = state.meta_tx.subscribe();
-            tracing::debug!(
-                "Joining existing download for {}, already have {} chunks",
-                key_str,
-                accumulated.len()
-            );
-            DownloadAction::Joined(receiver, accumulated, meta_rx)
-        } else {
-            let (sender, _) = broadcast::channel(1000);
-            let (meta_tx, meta_rx) = watch::channel(None);
-            let state = DownloadState {
-                sender: sender.clone(),
-                accumulated: Arc::new(RwLock::new(Vec::new())),
-                meta_tx,
-            };
-            downloads.insert(key_str.clone(), state);
-            tracing::debug!("Started new download for {}", key_str);
-            DownloadAction::Started(sender, meta_rx)
+        let mut downloads = self.downloads.lock();
+        if let Some(download) = downloads.get(key) {
+            tracing::debug!("Joining existing download for {}", key.hash_hex());
+            return DownloadAction::Joined(download.clone());
         }
+
+        let download = Arc::new(Download::new());
+        downloads.insert(key.clone(), download.clone());
+        tracing::debug!("Started new download for {}", key.hash_hex());
+        DownloadAction::Started(DownloadWriter {
+            downloads: self.downloads.clone(),
+            key: key.clone(),
+            download,
+            finished: false,
+        })
     }
 
-    /// Check if a download is in progress and subscribe to it.
-    /// Superseded by `join_or_start_download` in production; retained for tests.
-    #[cfg(test)]
-    #[allow(clippy::type_complexity)]
-    pub fn join_download(
-        &self,
-        key: &CacheKey,
-    ) -> Option<(
-        broadcast::Receiver<DownloadChunk>,
-        Vec<Bytes>,
-        watch::Receiver<Option<ResponseMetaResult>>,
-    )> {
-        let key_str = key.hash_hex();
-        let downloads = self.downloads.write();
-
-        if let Some(state) = downloads.get(&key_str) {
-            let receiver = state.sender.subscribe();
-            let accumulated = state.accumulated.read().clone();
-            let meta_rx = state.meta_tx.subscribe();
-            tracing::debug!(
-                "Joining existing download for {}, already have {} chunks",
-                key_str,
-                accumulated.len()
-            );
-            Some((receiver, accumulated, meta_rx))
-        } else {
-            None
+    /// Prevent a running download from being joined and from being stored.
+    /// Requests that already joined it still get their response.
+    pub fn invalidate(&self, key: &CacheKey) {
+        if let Some(download) = self.downloads.lock().remove(key) {
+            download.outdated.store(true, Ordering::SeqCst);
         }
     }
+}
 
-    /// Register a new download and get a sender to broadcast chunks.
-    /// Superseded by `join_or_start_download` in production; retained for tests.
-    #[cfg(test)]
-    pub fn start_download(
-        &self,
-        key: &CacheKey,
-    ) -> (
-        broadcast::Sender<DownloadChunk>,
-        watch::Receiver<Option<ResponseMetaResult>>,
-    ) {
-        let key_str = key.hash_hex();
-        let mut downloads = self.downloads.write();
+/// Exclusive write access to an in-flight download.
+///
+/// The download can be joined until the writer is dropped. Dropping it without a final
+/// status (panic, cancelled task) marks a begun download as failed, so readers never
+/// mistake a truncated body for a complete one.
+pub struct DownloadWriter {
+    downloads: DownloadMap,
+    key: CacheKey,
+    download: Arc<Download>,
+    finished: bool,
+}
 
-        let (sender, _) = broadcast::channel(1000);
-        let (meta_tx, meta_rx) = watch::channel(None);
-        let state = DownloadState {
-            sender: sender.clone(),
-            accumulated: Arc::new(RwLock::new(Vec::new())),
-            meta_tx,
+impl DownloadWriter {
+    pub fn key(&self) -> &CacheKey {
+        &self.key
+    }
+
+    pub fn download(&self) -> Arc<Download> {
+        self.download.clone()
+    }
+
+    pub fn is_outdated(&self) -> bool {
+        self.download.outdated.load(Ordering::SeqCst)
+    }
+
+    /// Publish the response status and headers.
+    pub fn publish_meta(&self, meta: Arc<ResponseMeta>) {
+        self.download
+            .status
+            .send_replace(DownloadStatus::Streaming(meta));
+    }
+
+    /// Append a body chunk and wake all readers.
+    pub fn push(&self, chunk: Bytes) {
+        let chunk = if chunk.len() < MIN_SHARED_CHUNK {
+            Bytes::copy_from_slice(&chunk)
+        } else {
+            chunk
         };
-        downloads.insert(key_str.clone(), state);
-
-        tracing::debug!("Started new download for {}", key_str);
-        (sender, meta_rx)
+        self.download.chunks.write().push(chunk);
+        self.download.status.send_modify(|_| ());
     }
 
-    /// Set response metadata (status + headers) for an in-flight download.
-    /// Called when upstream response headers are received.
-    pub fn set_response_meta(&self, key: &CacheKey, meta: ResponseMeta) {
-        let key_str = key.hash_hex();
-        let downloads = self.downloads.read();
-        if let Some(state) = downloads.get(&key_str) {
-            let _ = state.meta_tx.send(Some(Ok(meta)));
+    /// Concatenate everything received so far.
+    pub fn body(&self) -> Bytes {
+        let chunks = self.download.chunks.read();
+        match chunks.as_slice() {
+            [single] => single.clone(),
+            chunks => chunks.concat().into(),
         }
     }
 
-    /// Signal that the download failed before response headers were received.
-    /// Unblocks waiters with the actual error message.
-    pub fn set_response_error(&self, key: &CacheKey, error: String) {
-        let key_str = key.hash_hex();
-        let downloads = self.downloads.read();
-        if let Some(state) = downloads.get(&key_str) {
-            let _ = state.meta_tx.send(Some(Err(error)));
-        }
+    /// Mark the body as complete. Requests can still join until the writer is dropped,
+    /// which bridges the time until the response is stored in the cache.
+    pub fn complete(&mut self, meta: Arc<ResponseMeta>) {
+        self.finish(DownloadStatus::Complete(meta));
     }
 
-    /// Add a chunk to the accumulated data and broadcast it to all subscribers.
-    /// Both operations happen under the same read lock on `downloads`, making
-    /// them atomic with respect to `join_or_start_download` (which holds a write
-    /// lock while subscribing + reading accumulated). This prevents a race where
-    /// a joiner could receive the same chunk from both accumulated and broadcast.
-    pub fn add_chunk(&self, key: &CacheKey, chunk: Bytes) {
-        let key_str = key.hash_hex();
-        let downloads = self.downloads.read();
-
-        if let Some(state) = downloads.get(&key_str) {
-            state.accumulated.write().push(chunk.clone());
-            let _ = state.sender.send(DownloadChunk::Data(chunk));
-        }
+    pub fn not_shareable(mut self) {
+        self.finish(DownloadStatus::NotShareable);
     }
 
-    /// Mark a download as complete and remove it from tracking
-    pub fn complete_download(&self, key: &CacheKey) {
-        let key_str = key.hash_hex();
-        let mut downloads = self.downloads.write();
-        downloads.remove(&key_str);
-        tracing::debug!("Completed download for {}", key_str);
+    pub fn fail(mut self, error: Arc<ProxyError>) {
+        self.finish(DownloadStatus::Failed(error));
+    }
+
+    fn finish(&mut self, status: DownloadStatus) {
+        self.finished = true;
+        self.download.status.send_replace(status);
+    }
+}
+
+impl Drop for DownloadWriter {
+    fn drop(&mut self) {
+        if !self.finished {
+            let has_begun = !matches!(*self.download.status.borrow(), DownloadStatus::Connecting);
+            self.finish(if has_begun {
+                DownloadStatus::Failed(Arc::new(ProxyError::Network(
+                    "Download was aborted".to_string(),
+                )))
+            } else {
+                // Nothing has been delivered yet, so everybody can try on their own
+                DownloadStatus::NotShareable
+            });
+        }
+        let mut downloads = self.downloads.lock();
+        // After an invalidation, the entry may already belong to a newer download
+        if downloads
+            .get(&self.key)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.download))
+        {
+            downloads.remove(&self.key);
+        }
+        tracing::debug!("Finished download for {}", self.key.hash_hex());
     }
 }
 
@@ -206,111 +213,126 @@ mod tests {
         CacheKey::new("GET", "http://example.com/file.deb", &[])
     }
 
-    #[test]
-    fn test_start_and_join_download() {
-        let inflight = InflightDownloads::new();
-        let key = test_key();
+    fn meta() -> Arc<ResponseMeta> {
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert("x-custom", "value".parse().unwrap());
+        Arc::new(ResponseMeta {
+            status: hyper::StatusCode::OK,
+            headers,
+            vary: vec![],
+        })
+    }
 
-        // No download in progress
-        assert!(inflight.join_download(&key).is_none());
+    fn start(inflight: &InflightDownloads) -> DownloadWriter {
+        match inflight.join_or_start_download(&test_key()) {
+            DownloadAction::Started(writer) => writer,
+            DownloadAction::Joined(_) => panic!("expected to start a download"),
+        }
+    }
 
-        // Start download
-        let (_sender, _meta_rx) = inflight.start_download(&key);
-
-        // Now joining should succeed
-        let result = inflight.join_download(&key);
-        assert!(result.is_some());
+    fn join(inflight: &InflightDownloads) -> Arc<Download> {
+        match inflight.join_or_start_download(&test_key()) {
+            DownloadAction::Joined(download) => download,
+            DownloadAction::Started(_) => panic!("expected to join a download"),
+        }
     }
 
     #[test]
-    fn test_join_or_start_atomicity() {
+    fn test_join_until_finished() {
         let inflight = InflightDownloads::new();
-        let key = test_key();
+        let mut writer = start(&inflight);
+        join(&inflight);
+        writer.complete(meta());
+        join(&inflight);
+        drop(writer);
 
-        // First call should start a new download
-        let action1 = inflight.join_or_start_download(&key);
-        assert!(matches!(action1, DownloadAction::Started(_, _)));
-
-        // Second call for same key should join
-        let action2 = inflight.join_or_start_download(&key);
-        assert!(matches!(action2, DownloadAction::Joined(_, _, _)));
-
-        // After completion, next call should start a new one
-        inflight.complete_download(&key);
-        let action3 = inflight.join_or_start_download(&key);
-        assert!(matches!(action3, DownloadAction::Started(_, _)));
+        let writer = start(&inflight);
+        writer.not_shareable();
+        start(&inflight);
     }
 
     #[tokio::test]
-    async fn test_response_meta_propagates_to_joiner() {
+    async fn test_meta_and_chunks_reach_joiner() {
         let inflight = InflightDownloads::new();
-        let key = test_key();
+        let writer = start(&inflight);
+        writer.push(Bytes::from("early "));
 
-        // Start download
-        let (_sender, _meta_rx) = inflight.start_download(&key);
+        let download = join(&inflight);
+        let mut status = download.subscribe();
+        writer.publish_meta(meta());
 
-        // Join the download
-        let (_receiver, _chunks, mut joiner_meta_rx) = inflight.join_download(&key).unwrap();
+        status.changed().await.unwrap();
+        match &*status.borrow_and_update() {
+            DownloadStatus::Streaming(meta) => assert_eq!(meta.headers["x-custom"], "value"),
+            other => panic!("unexpected status {:?}", other),
+        }
 
-        // Initially no metadata
-        assert!(joiner_meta_rx.borrow().is_none());
-
-        // Set response metadata
-        inflight.set_response_meta(
-            &key,
-            ResponseMeta {
-                status: 200,
-                headers: vec![
-                    (
-                        "content-type".to_string(),
-                        "application/octet-stream".to_string(),
-                    ),
-                    ("x-custom".to_string(), "value".to_string()),
-                ],
-            },
-        );
-
-        // Joiner should now see the metadata
-        joiner_meta_rx.changed().await.unwrap();
-        let meta = joiner_meta_rx.borrow().clone().unwrap().unwrap();
-        assert_eq!(meta.status, 200);
-        assert_eq!(meta.headers.len(), 2);
-        assert_eq!(
-            meta.headers[0],
-            (
-                "content-type".to_string(),
-                "application/octet-stream".to_string()
-            )
-        );
-    }
-
-    #[tokio::test]
-    async fn test_response_error_propagates_to_joiner() {
-        let inflight = InflightDownloads::new();
-        let key = test_key();
-
-        let (_sender, _meta_rx) = inflight.start_download(&key);
-        let (_receiver, _chunks, mut joiner_meta_rx) = inflight.join_download(&key).unwrap();
-
-        // Signal an error
-        inflight.set_response_error(&key, "DNS lookup failed: evil.example.com".to_string());
-
-        // Joiner should see the error with the actual message
-        joiner_meta_rx.changed().await.unwrap();
-        let result = joiner_meta_rx.borrow().clone().unwrap();
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err(), "DNS lookup failed: evil.example.com");
+        // A chunk notifies readers although the status stays the same
+        writer.push(Bytes::from("late"));
+        status.changed().await.unwrap();
+        assert_eq!(download.chunk(0).unwrap(), "early ");
+        assert_eq!(download.chunk(1).unwrap(), "late");
+        assert!(download.chunk(2).is_none());
+        assert_eq!(writer.body(), "early late");
     }
 
     #[test]
-    fn test_complete_download_removes_entry() {
+    fn test_error_reaches_joiner() {
         let inflight = InflightDownloads::new();
-        let key = test_key();
+        let writer = start(&inflight);
+        let download = join(&inflight);
+        writer.fail(Arc::new(ProxyError::DnsError("example.com".to_string())));
+        match &*download.subscribe().borrow() {
+            DownloadStatus::Failed(e) => assert!(matches!(**e, ProxyError::DnsError(_))),
+            other => panic!("unexpected status {:?}", other),
+        }
+    }
 
-        let (_sender, _meta_rx) = inflight.start_download(&key);
-        assert!(inflight.join_download(&key).is_some());
+    #[test]
+    fn test_dropped_writer_fails_download() {
+        let inflight = InflightDownloads::new();
+        let writer = start(&inflight);
+        let download = join(&inflight);
+        drop(writer);
+        assert!(matches!(
+            &*download.subscribe().borrow(),
+            DownloadStatus::NotShareable
+        ));
 
-        inflight.complete_download(&key);
-        assert!(inflight.join_download(&key).is_none());
+        let writer = start(&inflight);
+        let download = join(&inflight);
+        writer.publish_meta(meta());
+        drop(writer);
+        assert!(matches!(
+            &*download.subscribe().borrow(),
+            DownloadStatus::Failed(_)
+        ));
+        // The key is free again
+        start(&inflight);
+    }
+
+    #[test]
+    fn test_small_chunks_do_not_pin_the_read_buffer() {
+        let writer = start(&InflightDownloads::new());
+        let buffer = Bytes::from(vec![0; 64 * 1024]);
+        writer.push(buffer.slice(..1000));
+        writer.push(buffer.slice(1000..));
+        let download = writer.download();
+        assert_ne!(download.chunk(0).unwrap().as_ptr(), buffer.as_ptr());
+        assert_eq!(download.chunk(1).unwrap().as_ptr(), buffer[1000..].as_ptr());
+    }
+
+    #[test]
+    fn test_invalidated_download_does_not_affect_its_successor() {
+        let inflight = InflightDownloads::new();
+        let outdated = start(&inflight);
+        inflight.invalidate(&test_key());
+        assert!(outdated.is_outdated());
+
+        let current = start(&inflight);
+        assert!(!current.is_outdated());
+        drop(outdated);
+        let action = inflight.join_or_start_download(&test_key());
+        assert!(matches!(action, DownloadAction::Joined(_)));
     }
 }

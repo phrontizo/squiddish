@@ -1,18 +1,24 @@
 use crate::error::{ProxyError, Result};
+use crate::proxy::streaming::{Activity, LimitedBody};
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
-use hyper::{Request, Response};
-use hyper_util::client::legacy::Client;
+use http_body_util::{Either, Empty};
+use hyper::body::{Body, Incoming};
+use hyper::{Method, Request, Response};
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::{Client, Error as ClientError};
 use hyper_util::rt::TokioExecutor;
+use std::error::Error;
+use std::future::Future;
+use std::io::ErrorKind;
 use std::time::Duration;
-use tokio::time::timeout;
+use tokio::time::{sleep_until, Instant};
 
-pub type HttpClient = Client<hyper_util::client::legacy::connect::HttpConnector, Full<Bytes>>;
+pub type HttpClient = Client<HttpConnector, RequestBody>;
+type RequestBody = Either<LimitedBody<Incoming>, Empty<Bytes>>;
 
-pub fn create_client() -> HttpClient {
-    let mut connector = hyper_util::client::legacy::connect::HttpConnector::new();
-    connector.set_connect_timeout(Some(Duration::from_secs(30)));
+pub fn create_client(connect_timeout: Duration) -> HttpClient {
+    let mut connector = HttpConnector::new();
+    connector.set_connect_timeout(Some(connect_timeout));
     connector.set_nodelay(true);
     connector.set_keepalive(Some(Duration::from_secs(60)));
 
@@ -22,86 +28,109 @@ pub fn create_client() -> HttpClient {
         .build(connector)
 }
 
+/// Send a request and wait for the response headers.
+///
+/// A server may close an idle connection just when it is reused. The client library only
+/// repeats requests that were not sent at all, so this case is handled here, for requests
+/// that can safely be sent twice.
 pub async fn fetch_with_timeout(
     client: &HttpClient,
-    req: Request<Full<Bytes>>,
-    timeout_secs: u64,
+    req: Request<LimitedBody<Incoming>>,
+    timeout: Duration,
 ) -> Result<Response<Incoming>> {
-    let uri = req.uri().clone();
-    let host = uri.host().unwrap_or("unknown");
+    let host = req.uri().host().unwrap_or("unknown").to_string();
+    let activity = req.body().activity();
 
-    tracing::debug!("DNS lookup for: {}", host);
-
-    timeout(Duration::from_secs(timeout_secs), client.request(req))
-        .await
-        .map_err(|_| {
-            tracing::error!("DNS lookup or connection timeout for: {}", host);
-            ProxyError::Io(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!("Request timed out connecting to {}", host),
-            ))
-        })?
-        .map_err(|e| {
-            // Inspect error chain for DNS/connection-refused errors
-            if is_dns_error(&e) {
-                tracing::error!("DNS lookup failed for {}: {}", host, e);
-                ProxyError::DnsError(format!("Failed to resolve hostname: {}", host))
-            } else {
-                tracing::error!("Connection failed to {}: {}", host, e);
-                ProxyError::HyperUtil(e.to_string())
+    let is_repeatable =
+        matches!(*req.method(), Method::GET | Method::HEAD) && req.body().is_end_stream();
+    let result = if is_repeatable {
+        let req = req.map(|_| Empty::new());
+        let first = client.request(req.clone().map(Either::Right));
+        match response_or_timeout(first, &activity, timeout, &host).await? {
+            Err(e) if is_connection_closed(&e) => {
+                tracing::debug!("Connection to {} was closed, trying again", host);
+                let second = client.request(req.map(Either::Right));
+                response_or_timeout(second, &activity, timeout, &host).await?
             }
-        })
+            result => result,
+        }
+    } else {
+        let response = client.request(req.map(Either::Left));
+        response_or_timeout(response, &activity, timeout, &host).await?
+    };
+    result.map_err(|e| request_error(&host, &e))
 }
 
-/// Inspect the error chain for DNS resolution failures.
-/// Walks the source chain looking for io::Error with specific error kinds,
-/// rather than relying on fragile string matching against error messages.
-fn is_dns_error(err: &(dyn std::error::Error + 'static)) -> bool {
-    let mut source = Some(err);
-    while let Some(err) = source {
-        if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
-            // ConnectionRefused/ConnectionReset are NOT DNS errors
-            // NotFound and "other" errors from getaddrinfo indicate DNS failure
-            if io_err.kind() == std::io::ErrorKind::Other {
-                // getaddrinfo failures surface as "Other" io errors
-                let msg = io_err.to_string();
-                if msg.contains("dns")
-                    || msg.contains("resolve")
-                    || msg.contains("Name or service not known")
-                    || msg.contains("nodename nor servname provided")
-                    || msg.contains("No address associated with hostname")
-                {
-                    return true;
+/// The timeout only covers the time in which the server is to act, so it doesn't limit the
+/// duration of large or slow uploads.
+async fn response_or_timeout<T>(
+    response: impl Future<Output = T>,
+    activity: &Activity,
+    timeout: Duration,
+    host: &str,
+) -> Result<T> {
+    tokio::pin!(response);
+    loop {
+        tokio::select! {
+            result = &mut response => return Ok(result),
+            _ = sleep_until(activity.waiting_since() + timeout) => {
+                if activity.waiting_since() + timeout <= Instant::now() {
+                    return Err(ProxyError::Timeout(format!("no response from {}", host)));
                 }
             }
         }
-        source = err.source();
+    }
+}
+
+/// Whether an established connection was closed before any response arrived
+fn is_connection_closed(error: &ClientError) -> bool {
+    if error.is_connect() {
+        return false;
+    }
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let is_incomplete = cause
+            .downcast_ref::<hyper::Error>()
+            .is_some_and(hyper::Error::is_incomplete_message);
+        let is_reset = cause.downcast_ref::<std::io::Error>().is_some_and(|e| {
+            matches!(
+                e.kind(),
+                ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe
+            )
+        });
+        if is_incomplete || is_reset {
+            return true;
+        }
+        source = cause.source();
     }
     false
 }
 
-pub async fn collect_body(mut body: Incoming, max_size: u64) -> Result<Bytes> {
-    let mut collected = Vec::new();
-
-    while let Some(frame) = body.frame().await {
-        let frame = frame?;
-        if let Some(chunk) = frame.data_ref() {
-            if collected.len() as u64 + chunk.len() as u64 > max_size {
-                return Err(ProxyError::ValidationFailed("Body too large".to_string()));
+/// Find the cause of a failed request in its error chain.
+fn request_error(host: &str, error: &(dyn Error + 'static)) -> ProxyError {
+    let mut message = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        // Failures of our own request body
+        match cause.downcast_ref::<ProxyError>() {
+            Some(ProxyError::RequestTooLarge(limit)) => return ProxyError::RequestTooLarge(*limit),
+            Some(ProxyError::ValidationFailed(e)) => {
+                return ProxyError::ValidationFailed(e.clone());
             }
-            collected.extend_from_slice(chunk);
+            _ => {}
         }
+        // hyper-util doesn't expose the error type, and the kind of the underlying
+        // io::Error is unstable, so its message is the only distinguishing feature.
+        if cause.to_string() == "dns error" {
+            return ProxyError::DnsError(format!("Failed to resolve hostname: {}", host));
+        }
+        if let Some(io_error) = cause.downcast_ref::<std::io::Error>() {
+            if io_error.kind() == ErrorKind::TimedOut {
+                return ProxyError::Timeout(format!("connecting to {}", host));
+            }
+        }
+        message = format!("{}: {}", message, cause);
+        source = cause.source();
     }
-
-    Ok(Bytes::from(collected))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_create_client() {
-        let _client = create_client();
-    }
+    ProxyError::Upstream(format!("{}: {}", host, message))
 }

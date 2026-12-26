@@ -6,6 +6,8 @@ services:
     ports:
       - "3128:3128"
     volumes:
+      # The container runs as uid 1000. New volumes get the right owner automatically;
+      # for bind mounts and volumes created by older versions: chown -R 1000:1000 <dir>
       - cache-data:/cache
     environment:
       # Server settings
@@ -25,9 +27,9 @@ services:
 
       # APT settings
       SQUIDDISH_APT_ENABLED: "true"
-      SQUIDDISH_APT_PACKAGE_TTL: "30d"    # .deb package files (immutable)
-      SQUIDDISH_APT_LIST_TTL: "1h"        # Package lists (Packages.gz, Release, etc.)
-      SQUIDDISH_APT_OTHER_TTL: "1d"       # Other APT files
+      SQUIDDISH_APT_PACKAGE_TTL: "30d"    # .deb files and by-hash indexes (immutable)
+      SQUIDDISH_APT_LIST_TTL: "1h"        # Everything else below /dists/, and Packages, Release, etc.
+      SQUIDDISH_APT_OTHER_TTL: "1d"       # Other APT files (unless the server sends a lifetime)
 
       # Security settings
       SQUIDDISH_MAX_BODY_SIZE: "10GB"
@@ -36,6 +38,7 @@ services:
       SQUIDDISH_STRICT_HTTPS: "true"
 
       # Host filtering (comma-separated, leave empty to allow all)
+      # Domains include their subdomains; IP addresses are allowed, ports are not
       # SQUIDDISH_ALLOWED_HOSTS: "ubuntu.com,debian.org"
       # SQUIDDISH_BLOCKED_HOSTS: "malicious.com"
 

@@ -1,5 +1,11 @@
+use crate::hosts::is_valid_pattern;
+use std::env::VarError;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use tokio::sync::Semaphore;
+
+/// Longest accepted timeout; deadlines far beyond it can't be represented
+const MAX_TIMEOUT_SECONDS: u64 = 365 * 86400;
 
 /// Parse size with units: B, KB, MB, GB, TB (case-insensitive)
 /// Examples: "1GB", "512MB", "1024", "2.5GB"
@@ -11,31 +17,23 @@ fn parse_size(s: &str) -> Option<u64> {
         return Some(num);
     }
 
-    // Parse with units
-    let (num_str, unit) = if let Some(n) = s.strip_suffix("TB") {
-        (n, 1024u64 * 1024 * 1024 * 1024)
-    } else if let Some(n) = s.strip_suffix("GB") {
-        (n, 1024u64 * 1024 * 1024)
-    } else if let Some(n) = s.strip_suffix("MB") {
-        (n, 1024u64 * 1024)
-    } else if let Some(n) = s.strip_suffix("KB") {
-        (n, 1024u64)
-    } else if let Some(n) = s.strip_suffix('B') {
-        (n, 1u64)
-    } else {
-        return None;
-    };
+    // Longer suffixes first: every unit ends in "B"
+    let units = [
+        ("TB", 1u64 << 40),
+        ("GB", 1 << 30),
+        ("MB", 1 << 20),
+        ("KB", 1 << 10),
+        ("B", 1),
+    ];
+    let (num_str, unit) = units
+        .iter()
+        .find_map(|(suffix, unit)| Some((s.strip_suffix(suffix)?, *unit)))?;
 
-    // Parse the numeric part (supports decimals, rejects negative/infinite values)
-    if let Ok(num) = num_str.trim().parse::<f64>() {
-        if num >= 0.0 && num.is_finite() {
-            Some((num * unit as f64) as u64)
-        } else {
-            None
-        }
-    } else {
-        None
-    }
+    // Parse the numeric part (supports decimals, rejects negative and out-of-range values)
+    let bytes = num_str.trim().parse::<f64>().ok()? * unit as f64;
+    (0.0..u64::MAX as f64)
+        .contains(&bytes)
+        .then_some(bytes as u64)
 }
 
 /// Parse duration with units: s, m, h, d (case-insensitive)
@@ -48,25 +46,32 @@ fn parse_duration(s: &str) -> Option<u64> {
         return Some(num);
     }
 
-    // Parse with units
-    let (num_str, multiplier) = if let Some(n) = s.strip_suffix('d') {
-        (n, 86400u64)
-    } else if let Some(n) = s.strip_suffix('h') {
-        (n, 3600u64)
-    } else if let Some(n) = s.strip_suffix('m') {
-        (n, 60u64)
-    } else if let Some(n) = s.strip_suffix('s') {
-        (n, 1u64)
-    } else {
-        return None;
-    };
+    let units = [('d', 86400u64), ('h', 3600), ('m', 60), ('s', 1)];
+    let (num_str, multiplier) = units
+        .iter()
+        .find_map(|(suffix, multiplier)| Some((s.strip_suffix(*suffix)?, *multiplier)))?;
 
-    // Parse the numeric part
-    if let Ok(num) = num_str.trim().parse::<u64>() {
-        Some(num * multiplier)
-    } else {
-        None
+    num_str.trim().parse::<u64>().ok()?.checked_mul(multiplier)
+}
+
+/// Parse a comma-separated list of host patterns. Patterns that can't match anything are
+/// errors, because a filter that silently does nothing is worse than none.
+fn parse_host_patterns(name: &str, value: &str) -> Result<Vec<String>, String> {
+    let patterns: Vec<String> = value
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if let Some(invalid) = patterns.iter().find(|p| !is_valid_pattern(p)) {
+        return Err(format!(
+            "Invalid {} pattern '{}': expected a domain (example.com) or IP address without scheme, port or path",
+            name, invalid
+        ));
     }
+    if patterns.is_empty() && !value.trim().is_empty() {
+        return Err(format!("Invalid {} '{}': no host patterns", name, value));
+    }
+    Ok(patterns)
 }
 
 #[derive(Debug, Clone)]
@@ -97,7 +102,7 @@ pub struct AptConfig {
     /// Enable APT-specific optimizations
     pub enabled: bool,
 
-    /// Cache package lists longer (default: 1 hour)
+    /// Cache package lists (default: 1 hour)
     pub list_ttl_seconds: u64,
 
     /// Cache .deb package files (default: 30 days)
@@ -109,16 +114,16 @@ pub struct AptConfig {
 
 #[derive(Debug, Clone)]
 pub struct SecurityConfig {
-    /// Maximum request body size (default: 10GB for large packages)
+    /// Maximum request and response body size (default: 10GB for large packages)
     pub max_body_size: u64,
 
-    /// Maximum concurrent connections
+    /// Maximum concurrent connections, including tunnels and background downloads
     pub max_connections: usize,
 
-    /// Request timeout in seconds
+    /// Timeout in seconds for connecting, response headers and stalled bodies
     pub timeout_seconds: u64,
 
-    /// Enable strict HTTPS validation
+    /// Only allow CONNECT to port 443
     pub strict_https: bool,
 
     /// Allowed host patterns (empty = allow all)
@@ -178,12 +183,25 @@ impl Config {
     /// Load config from environment variables with SQUIDDISH_ prefix.
     /// Returns an error if any set variable has an invalid value.
     pub fn from_env() -> Result<Self, String> {
-        Self::from_vars(|key| std::env::var(key).ok())
+        let mut invalid = Vec::new();
+        let config = Self::from_vars(|key| match std::env::var(key) {
+            Ok(value) => Some(value),
+            Err(VarError::NotPresent) => None,
+            Err(VarError::NotUnicode(_)) => {
+                invalid.push(key.to_string());
+                None
+            }
+        })?;
+        if invalid.is_empty() {
+            Ok(config)
+        } else {
+            Err(format!("{} is not valid UTF-8", invalid.join(", ")))
+        }
     }
 
     /// Load config from a variable lookup function.
     /// Returns an error if any provided variable has an invalid value.
-    pub fn from_vars(get_var: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+    pub fn from_vars(mut get_var: impl FnMut(&str) -> Option<String>) -> Result<Self, String> {
         let mut config = Self::default();
 
         // Bind address
@@ -269,19 +287,15 @@ impl Config {
         }
 
         if let Some(hosts) = get_var("SQUIDDISH_ALLOWED_HOSTS") {
-            config.security.allowed_hosts = hosts
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
+            config.security.allowed_hosts = parse_host_patterns("SQUIDDISH_ALLOWED_HOSTS", &hosts)?;
         }
 
         if let Some(hosts) = get_var("SQUIDDISH_BLOCKED_HOSTS") {
-            config.security.blocked_hosts = hosts
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
+            config.security.blocked_hosts = parse_host_patterns("SQUIDDISH_BLOCKED_HOSTS", &hosts)?;
+        }
+
+        if config.cache.cache_dir.as_os_str().is_empty() {
+            return Err("SQUIDDISH_CACHE_DIR must not be empty".to_string());
         }
 
         // Validate that critical parameters are not zero
@@ -297,8 +311,17 @@ impl Config {
         if config.security.max_connections == 0 {
             return Err("SQUIDDISH_MAX_CONNECTIONS must be greater than 0".to_string());
         }
+        if config.security.max_connections > Semaphore::MAX_PERMITS {
+            return Err(format!(
+                "SQUIDDISH_MAX_CONNECTIONS must not exceed {}",
+                Semaphore::MAX_PERMITS
+            ));
+        }
         if config.security.timeout_seconds == 0 {
             return Err("SQUIDDISH_TIMEOUT must be greater than 0".to_string());
+        }
+        if config.security.timeout_seconds > MAX_TIMEOUT_SECONDS {
+            return Err("SQUIDDISH_TIMEOUT must not exceed 365 days".to_string());
         }
 
         Ok(config)
@@ -432,5 +455,45 @@ mod tests {
         assert_eq!(parse_duration("7d"), Some(7 * 86400));
         assert_eq!(parse_duration("1D"), Some(86400)); // case insensitive
         assert_eq!(parse_duration("invalid"), None);
+    }
+
+    fn config_error(name: &str, value: &str) -> String {
+        Config::from_vars(|key| (key == name).then(|| value.to_string()))
+            .err()
+            .unwrap_or_else(|| panic!("{}={} was accepted", name, value))
+    }
+
+    #[test]
+    fn test_out_of_range_values_are_rejected() {
+        assert_eq!(parse_duration("999999999999999999d"), None);
+        assert_eq!(parse_size("99999999999TB"), None);
+        assert_eq!(parse_size("nanGB"), None);
+        assert_eq!(parse_size("GB"), None);
+        for (name, value) in [
+            ("SQUIDDISH_TTL", "999999999999999999d"),
+            ("SQUIDDISH_MAX_CONNECTIONS", "18446744073709551615"),
+            ("SQUIDDISH_TIMEOUT", "366d"),
+            ("SQUIDDISH_CACHE_DIR", ""),
+        ] {
+            assert!(config_error(name, value).contains(name));
+        }
+    }
+
+    #[test]
+    fn test_host_patterns() {
+        let config = Config::from_vars(|key| {
+            (key == "SQUIDDISH_BLOCKED_HOSTS").then(|| "*.a.com, b.com,[::1],10.0.0.1".to_string())
+        })
+        .unwrap();
+        assert_eq!(config.security.blocked_hosts.len(), 4);
+
+        // Documented way to allow all hosts
+        let empty = |key: &str| (key == "SQUIDDISH_ALLOWED_HOSTS").then(String::new);
+        assert!(Config::from_vars(empty).is_ok());
+
+        for value in ["http://a.com", "a.com:80", "*", ",", "ok.com,a.com/x"] {
+            assert!(config_error("SQUIDDISH_ALLOWED_HOSTS", value).contains("ALLOWED_HOSTS"));
+            assert!(config_error("SQUIDDISH_BLOCKED_HOSTS", value).contains("BLOCKED_HOSTS"));
+        }
     }
 }

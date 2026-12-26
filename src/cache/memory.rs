@@ -3,18 +3,29 @@ use moka::future::Cache;
 
 pub struct MemoryCache {
     cache: Cache<CacheKey, CacheEntry>,
+    max_entry_size: usize,
+}
+
+/// Bytes accounted for an entry, including its key.
+fn weight(key: &CacheKey, entry: &CacheEntry) -> usize {
+    entry.size() + std::mem::size_of::<CacheKey>() + key.uri().len()
 }
 
 impl MemoryCache {
     pub fn new(max_size: usize) -> Self {
         let cache = Cache::builder()
             .max_capacity(max_size as u64)
-            .weigher(|_key: &CacheKey, value: &CacheEntry| -> u32 {
-                u32::try_from(value.size()).unwrap_or(u32::MAX)
+            .weigher(|key: &CacheKey, value: &CacheEntry| -> u32 {
+                u32::try_from(weight(key, value)).unwrap_or(u32::MAX)
             })
             .build();
 
-        Self { cache }
+        Self {
+            cache,
+            // moka weights are 32 bits wide. Larger entries would be under-counted and
+            // let the cache outgrow its limit.
+            max_entry_size: max_size.min(u32::MAX as usize),
+        }
     }
 
     pub async fn get(&self, key: &CacheKey) -> Option<CacheEntry> {
@@ -22,6 +33,11 @@ impl MemoryCache {
     }
 
     pub async fn put(&self, key: CacheKey, entry: CacheEntry) {
+        // moka would accept an oversized entry and only evict it later
+        if weight(&key, &entry) > self.max_entry_size {
+            self.cache.invalidate(&key).await;
+            return;
+        }
         self.cache.insert(key, entry).await;
     }
 
@@ -40,6 +56,7 @@ mod tests {
         CacheEntry {
             data: Bytes::from(vec![0u8; size]),
             headers: vec![],
+            vary: vec![],
             status: 200,
             timestamp: SystemTime::now(),
             ttl_seconds: 3600,
@@ -99,12 +116,10 @@ mod tests {
         let entry = create_entry(2048);
 
         cache.put(key.clone(), entry).await;
-        // moka accepts then evicts oversized entries asynchronously
-        cache.cache.run_pending_tasks().await;
-        // Entry should not remain in cache since it exceeds capacity
+        // Not even temporarily: no pending eviction is run here
         assert!(
             cache.get(&key).await.is_none(),
-            "Oversized entry should be evicted"
+            "Oversized entry should not be stored"
         );
     }
 

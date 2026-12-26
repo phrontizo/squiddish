@@ -2,6 +2,7 @@
 name = "squiddish"
 version = "1.0.2"
 edition = "2021"
+rust-version = "1.85"
 license = "MIT"
 description = "High-performance HTTP caching proxy optimized for APT package managers"
 repository = "https://github.com/phrontizo/squiddish"
@@ -22,9 +23,11 @@ parking_lot = "0.12"
 sha2 = "0.10"
 hex = "0.4"
 httpdate = "1.0"
+socket2 = "0.6"
 tokio-stream = { version = "0.1", features = ["sync"] }
 
 [dev-dependencies]
+tokio = { version = "1.42", features = ["test-util"] }
 tempfile = "3.14"
 futures = "0.3"
 reqwest = { version = "0.12", features = ["rustls-tls"], default-features = false }

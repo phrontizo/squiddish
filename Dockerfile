@@ -54,12 +54,11 @@ RUN RUST_TARGET=$(cat /tmp/rust-target) && \
     mkdir src && \
     echo "fn main() {}" > src/main.rs && \
     touch src/lib.rs && \
-    cargo build --release --target $RUST_TARGET 2>/dev/null || true && \
+    cargo build --release --locked --target $RUST_TARGET && \
     rm -rf src
 
 # Copy source code
 COPY src ./src
-COPY tests ./tests
 
 # Build the actual binary and verify it targets the correct platform
 RUN RUST_TARGET=$(cat /tmp/rust-target) && \
@@ -69,9 +68,10 @@ RUN RUST_TARGET=$(cat /tmp/rust-target) && \
         export "$CC_VAR=$TARGET_CC"; \
     fi && \
     touch src/main.rs src/lib.rs && \
-    cargo build --release --target $RUST_TARGET && \
+    cargo build --release --locked --target $RUST_TARGET && \
     xx-verify target/$RUST_TARGET/release/squiddish && \
-    cp target/$RUST_TARGET/release/squiddish /build/squiddish
+    cp target/$RUST_TARGET/release/squiddish /build/squiddish && \
+    mkdir /build/empty-cache
 
 # Runtime stage - from scratch for minimal image
 FROM scratch
@@ -84,6 +84,10 @@ COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 
 # Copy the statically linked binary
 COPY --from=builder /build/squiddish /squiddish
+
+# Cache directory writable by the runtime user. Must exist before VOLUME: new named
+# volumes inherit its ownership, otherwise they would belong to root.
+COPY --from=builder --chown=1000:1000 /build/empty-cache /cache
 
 # Copy license files
 COPY LICENCE /LICENCE

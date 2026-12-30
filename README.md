@@ -55,13 +55,9 @@ docker build -t squiddish .
 docker run -d -p 3128:3128 -v ./cache:/cache squiddish
 ```
 
-The container runs as uid 1000. New named volumes get the right owner automatically, but a bind-mounted directory, or a
-volume created by version 1.0.2 or earlier, has to be writable for that user (`chown -R 1000:1000 ./cache`). Otherwise
-only the memory cache works, and a warning is logged for each file that can't be stored.
-
-Files cached on disk by version 1.0.2 or earlier are not used anymore, because those versions also stored responses that
-must not be shared. They are deleted when they are requested again or when space is needed. To free the space right away,
-empty the cache directory before starting the new version.
+The container runs as uid 1000. Named volumes get the right owner automatically, but a bind-mounted directory has to be
+writable for that user (`sudo chown -R 1000:1000 ./cache`). Otherwise only the memory cache works, and a warning is
+logged for each file that can't be stored.
 
 The Docker image uses a multi-stage build with musl for static linking, producing a minimal scratch-based image.
 Supports multi-arch: `linux/amd64` and `linux/arm64`.
@@ -75,6 +71,33 @@ Supports multi-arch: `linux/amd64` and `linux/arm64`.
 | `:v1.2.3` | Specific version |
 | `:v1.2` | Latest patch for a minor version |
 | `:v1` | Latest minor/patch for a major version |
+
+### Upgrading from 1.0.2 or earlier
+
+Check your allow and block lists first. Patterns with a scheme, port, path or inner wildcard (`https://debian.org`,
+`debian.org:80`, `10.0.0.0/8`, `deb.*.org`) now stop the process at startup. Earlier versions accepted them, but they
+never matched anything. Use `debian.org`, which includes its subdomains, and list IP addresses one by one.
+`*.debian.org` never matched anything either, and now means the same as `debian.org`.
+
+An empty `SQUIDDISH_CACHE_DIR` and a `SQUIDDISH_TIMEOUT` of more than 365 days are also rejected now. If the container
+keeps restarting after the upgrade, `docker logs squiddish-proxy` shows which setting is invalid.
+
+A named volume, as in `compose.yml`, usually needs no changes. Earlier versions couldn't write to a new named volume, so
+it is still empty, and Docker corrects its owner when the new version starts. If the log shows `Permission denied`,
+change the owner of the cache directory and restart the container:
+
+```bash
+# Bind mount
+sudo chown -R 1000:1000 ./cache
+
+# Named volume (docker volume ls shows the exact name)
+docker run --rm -v squiddish_cache-data:/cache alpine chown -R 1000:1000 /cache
+```
+
+Files stored by earlier versions are not used anymore, because those versions also stored responses that must not be
+shared. They are deleted when they are requested again or when space is needed. To free the space right away, run
+`docker compose down`, then empty the cache directory or remove the named volume
+(`docker volume rm squiddish_cache-data`).
 
 ## Usage
 

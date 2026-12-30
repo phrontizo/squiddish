@@ -6,8 +6,8 @@ services:
     ports:
       - "3128:3128"
     volumes:
-      # The container runs as uid 1000. New volumes get the right owner automatically;
-      # for bind mounts and volumes created by older versions: chown -R 1000:1000 <dir>
+      # The container runs as uid 1000. Named volumes get the right owner automatically;
+      # for bind mounts: chown -R 1000:1000 <dir>
       - cache-data:/cache
     environment:
       # Server settings
